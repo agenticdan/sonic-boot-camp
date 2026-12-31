@@ -87,6 +87,10 @@ python tools/build.py
 
 The files are written to `dist/`.
 
+## Contributing
+
+Issues and pull requests are welcome, in English or Portuguese. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Credits
 
 - [praydog](https://github.com/praydog/REFramework) for REFramework

@@ -87,6 +87,10 @@ python tools/build.py
 
 Os arquivos saem em `dist/`.
 
+## Como contribuir
+
+Issues e pull requests são bem-vindos, em português ou em inglês. Veja [CONTRIBUTING.md](CONTRIBUTING.md#como-contribuir).
+
 ## Créditos
 
 - [praydog](https://github.com/praydog/REFramework) pelo REFramework
