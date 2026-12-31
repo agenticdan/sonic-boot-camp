@@ -1,57 +1,63 @@
 -- =============================================================================
--- Guile Charge Coach  (REFramework / Street Fighter 6)
--- Mostra o charge do Guile lido direto do jogo, avisa com som quando carrega
--- e explica por que um especial nao saiu ou por que o combo caiu.
+-- Guile Charge Coach for Street Fighter 6 (REFramework script)
+-- Shows Guile's charge read straight from the game, plays a sound when it is
+-- ready and explains why a special did not come out or why a combo dropped.
 --
--- Funciona so em: Treino, Guia de personagem / Trials e Replay.
--- Fica desligado em qualquer modo online.
--- So LE dados do jogo e toca um som: nao aperta botao nem altera nada da luta.
+-- Works only in Training, Character Guide / Combo Trials and Replays.
+-- Stays off in every online mode.
+-- Only READS game data and plays one sound: it never presses a button or
+-- changes anything in the fight.
+--
+-- Copyright (C) 2026 dan_mineiro
+-- SPDX-License-Identifier: GPL-3.0-only
+-- Free software under the GNU General Public License v3.0, without any
+-- warranty. See the LICENSE file or <https://www.gnu.org/licenses/>.
 -- =============================================================================
 
-local VERSION     = "1.7"
+local VERSION     = "1.8.0"
+local DEFAULT_LANG = 1      -- 1 = English, 2 = Portuguese (each download changes only this line)
+
 local CONFIG_FILE = "guile_coach_config.json"
 local LOG_FILE    = "guile_coach_log.json"
 local DIAG_FILE   = "guile_coach_diag.json"
 local TRACE_FILE  = "guile_coach_trace.json"
-local TRACE_OLD_FILE = "guile_coach_trace_anterior.json"
+local TRACE_OLD_FILE = "guile_coach_trace_previous.json"
 local GUILE_ID    = 18
 
 -- ---------------------------------------------------------------------------
--- Configuracao
+-- Settings
 -- ---------------------------------------------------------------------------
 local DEFAULTS = {
     config_version = 5,
+    lang         = DEFAULT_LANG,
     enabled      = true,
-    window       = true,   -- janela propria de opcoes
-    side         = 1,      -- 1 = automatico, 2 = P1, 3 = P2
+    window       = true,   -- options window
+    side         = 1,      -- 1 = automatic, 2 = P1, 3 = P2
     show_bars    = true,
     show_super   = false,
     show_cards   = true,
     show_success = true,
-    keep_cards   = true,   -- as explicacoes ficam ate reiniciar o treino
-    card_seconds = 9,      -- usado so quando keep_cards esta desligado
+    keep_cards   = true,   -- explanations stay until the training reset
+    card_seconds = 9,      -- only used when keep_cards is off
     max_cards    = 2,
     x            = 0.5,
     y            = 0.19,
     scale        = 1.0,
-    screen_h     = 0,      -- altura da tela vista por ultimo (define o tamanho da fonte)
+    screen_h     = 0,      -- last screen height seen (sets the font size)
     no_accents   = false,
     sound        = true,
-    sound_source = 1,      -- 1 = som do jogo, 2 = programa a parte
-    sfx_boom     = 18203,
-    sfx_fk       = 18212,
-    sfx_number   = 122,    -- numero na lista "Ouvir todos os sons"; vira o efeito certo no primeiro uso
+    sfx_boom     = 297,
+    sfx_fk       = 297,
     sound_boom   = true,
     sound_fk     = true,
-    sound_combo  = false,  -- apitar so durante combo
-    lead         = 0,      -- avisar N frames antes de completar
+    sound_combo  = false,  -- play only during a combo
+    lead         = 0,      -- warn N frames before the charge is ready
 }
 
 local cfg = {}
 do
     local ok, saved = pcall(json.load_file, CONFIG_FILE)
     saved = (ok and type(saved) == "table") and saved or {}
-    if saved.config_version ~= DEFAULTS.config_version then saved.sfx_number, saved.config_version = nil, nil end
     for k, v in pairs(DEFAULTS) do
         if type(saved[k]) == type(v) then cfg[k] = saved[k] else cfg[k] = v end
     end
@@ -59,8 +65,11 @@ end
 local cfg_dirty_at
 local function save_cfg() pcall(json.dump_file, CONFIG_FILE, cfg) end
 
+-- Every text the player sees goes through here
+local function tr(en, pt) return cfg.lang == 2 and pt or en end
+
 -- ---------------------------------------------------------------------------
--- Erros e diagnostico (gravados em reframework/data para facilitar o ajuste)
+-- Errors and diagnostics (saved to reframework/data to help bug reports)
 -- ---------------------------------------------------------------------------
 local diag = { version = VERSION, errors = {}, charges = {}, sound = {}, mode = 0 }
 local diag_seen, diag_dirty = {}, true
@@ -77,7 +86,7 @@ local function flush_diag()
 end
 
 -- ---------------------------------------------------------------------------
--- Golpes do Guile (action id -> nome)
+-- Guile's moves (action id -> name)
 -- ---------------------------------------------------------------------------
 local NAMES = {
     [600]="5LP",[601]="5LP",[602]="5LP",[605]="5MP",[607]="4HP (TC)",[609]="5HP",
@@ -114,13 +123,13 @@ local function move_name(a)
     if is_sa1(a)   then return "SA1" end
     if is_sa2(a)   then return a <= 1211 and "SA2" or "Sonic Break" end
     if is_sa3(a)   then return "SA3" end
-    if in_range(a, 700, 725) then return "agarrão" end
+    if in_range(a, 700, 725) then return tr("throw", "agarrão") end
     if in_range(a, 850, 857) then return "Drive Impact" end
-    return "golpe " .. tostring(a)
+    return tr("move ", "golpe ") .. tostring(a)
 end
 
 -- ---------------------------------------------------------------------------
--- NUCLEO: recebe um quadro por vez e gera os avisos. Nao toca no jogo.
+-- CORE: takes one frame at a time and creates the explanations. Never touches the game.
 -- ---------------------------------------------------------------------------
 local P_MASK, K_MASK = 16 | 32 | 64, 128 | 256 | 512
 local HIST = 200
@@ -129,11 +138,11 @@ local core = {}
 local function new_charge(back)
     return { back = back, cur = 0, ok = 45, max = back and 10 or 12, seg = 0, zero = 0, full = nil, rel = nil, spent = 0, rels = {} }
 end
-local events = {}       -- avisos (mais novo primeiro)
-local log_dirty         -- hora do ultimo aviso ainda nao gravado
-local on_ready          -- funcao chamada quando um charge completa
-local read_main, count_shots   -- leituras feitas so quando preciso
-local once                     -- caixa-preta
+local events = {}       -- explanations (newest first)
+local log_dirty         -- time of the last explanation not saved yet
+local on_ready          -- called when a charge becomes ready
+local read_main, count_shots   -- reads done only when needed
+local once                     -- crash recorder
 
 local function reset_core()
     core = {
@@ -150,7 +159,7 @@ local function valid(i) local h = H(i); return h and h.i == i and h or nil end
 
 local function push_event(ev)
     ev.i, ev.clock = core.i, os.clock()
-    -- caixa-preta: os ultimos quadros, para analise posterior
+    -- keep the last frames for later analysis
     local t = {}
     for q = math.max(1, core.i - 110), core.i do
         local h = valid(q)
@@ -165,9 +174,9 @@ local function push_event(ev)
     return ev
 end
 
-local function plural(n) return tostring(n) .. "f" end
+local function fr(n) return tostring(n) .. "f" end
 
--- Atualiza um contador de charge e guarda como ele foi solto
+-- Updates one charge counter and remembers how it was released
 local function track_charge(c, cur, ok, max, consumed)
     local i, prev = core.i, c.cur
     c.ok, c.max = ok or c.ok, max or c.max
@@ -191,7 +200,7 @@ local function track_charge(c, cur, ok, max, consumed)
     c.cur = cur
 end
 
--- Quadros restantes para apertar o botao depois de soltar (0 = fechada)
+-- Frames left to press the button after releasing (0 = closed)
 local function window_left(c)
     local r = c.rel
     if not r or r.consumed or r.val < c.ok or c.spent >= r.i then return 0 end
@@ -205,37 +214,37 @@ local function last_action(pred, before)
     end
 end
 
--- Explica por que faltou charge
+-- Explains why the charge was short
 local function explain_short(c, rel, what, dir)
     local miss = c.ok - rel.val
-    local out = { string.format("Charge: %d de %df. Faltaram %s.", rel.val, c.ok, plural(miss)) }
+    local out = { string.format(tr("Charge: %d of %df. You were %s short.", "Charge: %d de %df. Faltaram %s."), rel.val, c.ok, fr(miss)) }
     local b = rel.before
     local sp = last_action(is_special, rel.seg)
     if b and not b.consumed and b.val >= 8 and b.val < c.ok and rel.seg - b.i <= 15
         and not (sp and sp.start >= b.i) then
-        out[2] = string.format("O charge zerou no meio: você soltou %s por %s quando já tinha %s.",
-            dir, plural(math.max(1, rel.seg - b.i)), plural(b.val))
+        out[2] = string.format(tr("The charge was lost midway: you let go of %s for %s when you already had %s.", "O charge zerou no meio: você soltou %s por %s quando já tinha %s."),
+            dir, fr(math.max(1, rel.seg - b.i)), fr(b.val))
     elseif sp and rel.seg - sp.start <= 70 then
         local idle = math.max(0, rel.seg - sp.start - 1)
         if idle >= miss then
-            out[2] = string.format("Depois do %s você levou %s para voltar a segurar %s. Volte %s antes.",
-                move_name(sp.id), plural(idle), dir, plural(miss))
+            out[2] = string.format(tr("After %s you took %s to hold %s again. Start %s earlier.", "Depois do %s você levou %s para voltar a segurar %s. Volte %s antes."),
+                move_name(sp.id), fr(idle), dir, fr(miss))
         elseif idle > 0 then
-            out[2] = string.format("Depois do %s você levou %s para voltar a segurar %s. Mesmo voltando na hora faltariam %s: atrase o %s ou use mais um golpe antes.",
-                move_name(sp.id), plural(idle), dir, plural(miss - idle), what)
+            out[2] = string.format(tr("After %s you took %s to hold %s again. Even with no delay you would be %s short: delay the %s or add one more hit first.", "Depois do %s você levou %s para voltar a segurar %s. Mesmo voltando na hora faltariam %s: atrase o %s ou use mais um golpe antes."),
+                move_name(sp.id), fr(idle), dir, fr(miss - idle), what)
         else
-            out[2] = string.format("Você voltou a segurar na hora certa. Falta tempo: atrase o %s %s ou use mais um golpe antes.", what, plural(miss))
+            out[2] = string.format(tr("You started holding again on time, but there was not enough time: delay the %s by %s or add one more hit first.", "Você voltou a segurar na hora certa. Falta tempo: atrase o %s %s ou use mais um golpe antes."), what, fr(miss))
         end
     else
-        out[2] = string.format("Segure %s por mais %s antes de soltar.", dir, plural(miss))
+        out[2] = string.format(tr("Hold %s for %s more before letting go.", "Segure %s por mais %s antes de soltar."), dir, fr(miss))
     end
     return out, miss
 end
 
 local function fail_event(p, kind, lines)
     local got = p.got and move_name(p.got) or nil
-    if got then lines[#lines + 1] = "No lugar saiu: " .. got .. "." end
-    local ev = push_event({ type = "falha", kind = kind, what = p.what, title = string.upper(p.what) .. " NÃO SAIU", lines = lines, color = "bad" })
+    if got then lines[#lines + 1] = tr("Came out instead: ", "No lugar saiu: ") .. got .. "." end
+    local ev = push_event({ type = "fail", kind = kind, what = p.what, title = string.upper(p.what) .. tr(" DID NOT COME OUT", " NÃO SAIU"), lines = lines, color = "bad" })
     core.last_fail = { i = p.i, ev = ev, what = p.what }
     core.last_rel[p.kind] = p.rel and p.rel.i or nil
 end
@@ -245,24 +254,26 @@ local function resolve_fail(p)
     if p.kind == "SA" then
         local need = p.need
         if p.super < need then
-            return fail_event(p, "sem_barra", { string.format("Faltou barra: o %s pede %d e você tinha %.1f.", p.what, need // 10000, p.super // 1000 / 10) })
+            return fail_event(p, "no_meter", { string.format(tr("Not enough meter: %s needs %d and you had %.1f.", "Faltou barra: o %s pede %d e você tinha %.1f."), p.what, need // 10000, p.super // 1000 / 10) })
         elseif rel.val < c.ok then
-            local lines = explain_short(c, rel, p.what, "trás")
+            local lines = explain_short(c, rel, p.what, tr("back", "trás"))
             return fail_event(p, "charge", lines)
         elseif p.since > c.max then
-            return fail_event(p, "lento", {
-                string.format("Movimento lento: %s entre soltar o charge e apertar.", plural(p.since)),
-                string.format("A janela é de cerca de %s. Faça frente, trás, frente mais rápido.", plural(c.max)) })
+            return fail_event(p, "slow", {
+                string.format(tr("Motion too slow: %s between letting go of the charge and pressing.", "Movimento lento: %s entre soltar o charge e apertar."), fr(p.since)),
+                string.format(tr("The window is about %s. Do forward, back, forward faster.", "A janela é de cerca de %s. Faça frente, trás, frente mais rápido."), fr(c.max)) })
         end
-        return fail_event(p, "ocupado", { "Charge e tempo estavam certos.", "O golpe anterior não podia ser cancelado nesse momento." })
+        return fail_event(p, "busy", { tr("Charge and timing were right.", "Charge e tempo estavam certos."), tr("The previous move could not be canceled at that moment.", "O golpe anterior não podia ser cancelado nesse momento.") })
     end
 
     local boom = p.kind == "SB"
-    local dir, go, btn = boom and "trás" or "baixo", boom and "frente" or "cima", boom and "soco" or "chute"
+    local dir = boom and tr("back", "trás") or tr("down", "baixo")
+    local go  = boom and tr("forward", "frente") or tr("up", "cima")
+    local btn = boom and tr("punch", "soco") or tr("kick", "chute")
     if p.early then
-        return fail_event(p, "botao_antes", {
-            string.format("Você apertou o %s %s antes de ir para %s.", btn, plural(p.early), go),
-            string.format("Primeiro %s, depois o %s (ou os dois juntos).", go, btn) })
+        return fail_event(p, "button_early", {
+            string.format(tr("You pressed %s %s before going %s.", "Você apertou o %s %s antes de ir para %s."), btn, fr(p.early), go),
+            string.format(tr("First %s, then %s (or both together).", "Primeiro %s, depois o %s (ou os dois juntos)."), go, btn) })
     end
     if rel.val < c.ok then
         local lines = explain_short(c, rel, p.what, dir)
@@ -270,32 +281,32 @@ local function resolve_fail(p)
     end
     if boom and p.d == "3" and p.since <= c.max then
         return fail_event(p, "diagonal", {
-            string.format("O charge estava cheio e o soco entrou a tempo (%s de %df).", plural(p.since), c.max),
-            "Mas baixo ainda estava segurado (3). Solte baixo e vá para frente pura (6) antes do soco." })
+            string.format(tr("The charge was full and the punch was in time (%s of %df).", "O charge estava cheio e o soco entrou a tempo (%s de %df)."), fr(p.since), c.max),
+            tr("But down was still held (3). Let go of down and go to pure forward (6) before the punch.", "Mas baixo ainda estava segurado (3). Solte baixo e vá para frente pura (6) antes do soco.") })
     end
     if p.since > c.max then
-        return fail_event(p, "janela", {
-            string.format("O charge estava cheio, mas passaram %s entre soltar e apertar.", plural(p.since)),
-            string.format("A janela é de %s. Aperte o %s junto com %s.", plural(c.max), btn, go) })
+        return fail_event(p, "window", {
+            string.format(tr("The charge was full, but %s passed between letting go and pressing.", "O charge estava cheio, mas passaram %s entre soltar e apertar."), fr(p.since)),
+            string.format(tr("The window is %s. Press %s together with %s.", "A janela é de %s. Aperte o %s junto com %s."), fr(c.max), btn, go) })
     end
     if boom and (p.shots or 0) > 0 then
-        return fail_event(p, "projetil", { "Comando certo, mas já havia um projétil seu na tela.", "O limite é um Sonic Boom por vez." })
+        return fail_event(p, "projectile", { tr("The command was right, but you already had a projectile on screen.", "Comando certo, mas já havia um projétil seu na tela."), tr("The limit is one Sonic Boom at a time.", "O limite é um Sonic Boom por vez.") })
     end
     local pa = p.during
     if pa and is_normal(pa) then
         if p.contact and p.contact >= 0 then
             return fail_event(p, "cancel", {
-                "Charge e comando estavam certos.",
-                string.format("O %s não cancelou: o %s entrou %s depois do contato. Aperte mais perto do impacto.", move_name(pa), btn, plural(p.contact)) })
+                tr("Charge and command were right.", "Charge e comando estavam certos."),
+                string.format(tr("%s did not cancel: the %s came %s after contact. Press closer to the hit.", "O %s não cancelou: o %s entrou %s depois do contato. Aperte mais perto do impacto."), move_name(pa), btn, fr(p.contact)) })
         end
-        return fail_event(p, "sem_contato", {
-            "Charge e comando estavam certos.",
-            string.format("O %s não encostou, e sem contato ele não cancela.", move_name(pa)) })
+        return fail_event(p, "whiff", {
+            tr("Charge and command were right.", "Charge e comando estavam certos."),
+            string.format(tr("%s did not touch the opponent, and it cannot cancel without contact.", "O %s não encostou, e sem contato ele não cancela."), move_name(pa)) })
     end
-    return fail_event(p, "ocupado", {
-        "Charge e comando estavam certos.",
-        pa and is_attack(pa) and string.format("O Guile ainda estava preso no %s quando você apertou.", move_name(pa))
-            or "O Guile ainda não podia agir quando você apertou." })
+    return fail_event(p, "busy", {
+        tr("Charge and command were right.", "Charge e comando estavam certos."),
+        pa and is_attack(pa) and string.format(tr("Guile was still busy with %s when you pressed.", "O Guile ainda estava preso no %s quando você apertou."), move_name(pa))
+            or tr("Guile could not act yet when you pressed.", "O Guile ainda não podia agir quando você apertou.") })
 end
 
 local function resolve_ok(p, act)
@@ -308,21 +319,21 @@ local function resolve_ok(p, act)
                   (not boom and (act == 981 or act == 983 or act == 985 or act == 990 or act == 992 or act == 994))
     end
     if p.rel and p.rel.val >= p.c.ok then
-        lines[1] = p.rel.spare <= 0 and "Charge no limite: sem folga." or string.format("Charge pronto %s antes de soltar.", plural(p.rel.spare))
+        lines[1] = p.rel.spare <= 0 and tr("Charge ready at the last moment: no room to spare.", "Charge no limite: sem folga.") or string.format(tr("Charge ready %s before you let go.", "Charge pronto %s antes de soltar."), fr(p.rel.spare))
     end
     if perfect == false and p.gap then
-        lines[#lines + 1] = string.format("Não foi o perfeito: %s entre %s e o %s. Tente até 2f.", plural(p.gap), boom and "frente" or "cima", boom and "soco" or "chute")
+        lines[#lines + 1] = string.format(tr("Not the perfect one: %s between %s and the %s. Try 2f or less.", "Não foi o perfeito: %s entre %s e o %s. Tente até 2f."), fr(p.gap), boom and tr("forward", "frente") or tr("up", "cima"), boom and tr("punch", "soco") or tr("kick", "chute"))
     end
-    push_event({ type = "ok", kind = perfect and "perfeito" or "normal", what = p.what,
-        title = p.what .. (perfect and " PERFEITO" or " saiu"), lines = lines, color = perfect and "good" or "info", brief = true })
+    push_event({ type = "ok", kind = perfect and "perfect" or "normal", what = p.what,
+        title = p.what .. (perfect and tr(" PERFECT", " PERFEITO") or tr(" came out", " saiu")), lines = lines, color = perfect and "good" or "info", brief = true })
 end
 
--- soco+chute da mesma forca = agarrao, parry/Drive Rush ou Drive Impact
+-- same-strength punch+kick = throw, parry/Drive Rush or Drive Impact
 local function is_pair(btn)
     return (btn & 144) == 144 or (btn & 288) == 288 or (btn & 576) == 576
 end
 
--- Ha quantos quadros a direcao esta segurada (bit = campo do historico)
+-- First frame of the current hold of a direction (field of the history)
 local function held_since(field)
     local q = core.i
     if not H(q)[field] then return nil end
@@ -337,14 +348,14 @@ local function try_open_attempt(f, newP, newK)
     if is_air(f.act) and not newK then return end
 
     local base = { i = i, d = f.d, during = f.act, live = 0, super = f.super }
-    base.quiet = in_range(f.act, 700, 725)     -- apertar botoes durante o agarrao nao e tentativa
+    base.quiet = in_range(f.act, 700, 725)     -- mashing during a throw is not an attempt
     base.contact = (core.last_contact > 0 and valid(core.last_contact) and core.acts[#core.acts]
         and core.last_contact >= core.acts[#core.acts].start) and (i - core.last_contact) or nil
 
-    -- Super: carrega, frente, tras, frente + botao
+    -- Super: charge, forward, back, forward + button
     local rel = core.sb_big
     if rel and i - rel.i <= 40 and core.last_rel.SA ~= rel.i then
-        local function back_to(q, field)      -- inicio do trecho 'field' que termina perto de q
+        local function back_to(q, field)      -- start of the 'field' stretch that ends near q
             local stop = q - 8
             while valid(q) and not H(q)[field] do q = q - 1; if q < stop then return nil end end
             if not valid(q) then return nil end
@@ -371,7 +382,7 @@ local function try_open_attempt(f, newP, newK)
             if c.spent > rel.i and c.spent < i then return nil end
             return base
         end
-        -- botao antes da direcao: espera ate 3f para ver se a direcao vem
+        -- button before the direction: wait up to 3f to see if the direction comes
         if not since and ((c.cur >= c.ok) or (rel and not rel.consumed and rel.val >= c.ok and i - rel.i + 1 <= c.max and c.spent < rel.i)) then
             base.wait, base.field, base.rel = 3, field, rel
             return base
@@ -435,7 +446,7 @@ local function step_attempts(f, changed)
     end
 end
 
--- Combo que caiu por tempo (o oponente se recuperou em pe / agachado)
+-- Dropped combos (the opponent recovered standing or crouching)
 local function seq_text(list, before)
     local t = {}
     for _, m in ipairs(list) do if m.start < before then t[#t + 1] = m.name end end
@@ -444,14 +455,22 @@ local function seq_text(list, before)
     return (extra and "... > " or "") .. table.concat(t, " > ")
 end
 
-local DIR_NAMES = { ["1"]="baixo-trás (1)", ["2"]="baixo (2)", ["3"]="baixo-frente (3)", ["4"]="trás (4)", ["5"]="neutro (5)",
-    ["6"]="frente (6)", ["7"]="cima-trás (7)", ["8"]="cima (8)", ["9"]="cima-frente (9)" }
+local function dir_name(d)
+    local names = {
+        ["1"] = tr("down-back (1)", "baixo-trás (1)"),   ["2"] = tr("down (2)", "baixo (2)"),
+        ["3"] = tr("down-forward (3)", "baixo-frente (3)"), ["4"] = tr("back (4)", "trás (4)"),
+        ["5"] = tr("neutral (5)", "neutro (5)"),         ["6"] = tr("forward (6)", "frente (6)"),
+        ["7"] = tr("up-back (7)", "cima-trás (7)"),      ["8"] = tr("up (8)", "cima (8)"),
+        ["9"] = tr("up-forward (9)", "cima-frente (9)"),
+    }
+    return names[d] or d
+end
 local function open_drop()
     local c = core.combo
     core.drop = { r = core.i, seq = c and c.seq or {}, last_hit = c and c.last_hit or core.i }
 end
 
-local function free_frame(a)       -- primeiro quadro em que o golpe 'a' libera o Guile
+local function free_frame(a)       -- first frame in which Guile can act after move 'a'
     return a.free or a.finish or core.i
 end
 
@@ -461,8 +480,8 @@ local function step_drop(f)
     local lf = core.last_fail
     if lf and lf.i >= d.last_hit - 25 and not lf.ev.merged then
         lf.ev.merged = true
-        lf.ev.title = "COMBO CAIU: " .. seq_text(d.seq, lf.i) .. " > (" .. lf.what .. ")"
-        table.insert(lf.ev.lines, 1, "O " .. lf.what .. " não saiu.")
+        lf.ev.title = tr("COMBO DROPPED: ", "COMBO CAIU: ") .. seq_text(d.seq, lf.i) .. " > (" .. lf.what .. ")"
+        table.insert(lf.ev.lines, 1, string.format(tr("The %s did not come out.", "O %s não saiu."), lf.what))
         lf.ev.wrap, lf.ev.clock = nil, os.clock()
         log_dirty = os.clock()
         core.drop = nil
@@ -470,7 +489,7 @@ local function step_drop(f)
     end
     if core.pend then return end
 
-    -- Achou contato: mede o atraso
+    -- Contact found: measure how late it was
     if core.last_contact >= d.r then
         core.drop = nil
         local late = core.last_contact - d.r + 1
@@ -482,27 +501,27 @@ local function step_drop(f)
         if not cur or cur.start < d.last_hit or cur.start > d.r + 6 or late > 12 then return end
         local before
         for n = idx - 1, 1, -1 do if is_attack(core.acts[n].id) then before = core.acts[n]; break end end
-        local lines = { string.format("O %s encostou %s tarde.", move_name(cur.id), plural(late)) }
+        local lines = { string.format(tr("%s connected %s late.", "O %s encostou %s tarde."), move_name(cur.id), fr(late)) }
         if is_boom(cur.id) and not (before and is_normal(before.id) and cur.start - d.last_hit <= 30) then return end
         if before then
             local delay = math.max(0, cur.start - free_frame(before))
             if is_boom(cur.id) then
-                lines[2] = string.format("Ele começou %s depois que o %s liberou. O Boom viaja: chegue mais perto ou cancele antes.", plural(delay), move_name(before.id))
+                lines[2] = string.format(tr("It started %s after %s recovered. The Boom has to travel: get closer or cancel earlier.", "Ele começou %s depois que o %s liberou. O Boom viaja: chegue mais perto ou cancele antes."), fr(delay), move_name(before.id))
             elseif delay >= late then
-                lines[2] = string.format("Você esperou %s depois que o %s acabou. Aperte %s antes.", plural(delay), move_name(before.id), plural(late))
+                lines[2] = string.format(tr("You waited %s after %s ended. Press %s earlier.", "Você esperou %s depois que o %s acabou. Aperte %s antes."), fr(delay), move_name(before.id), fr(late))
             elseif delay > 0 then
-                lines[2] = string.format("Você esperou %s, mas mesmo no tempo perfeito faltariam %s: esse link pede counter hit, Drive Rush ou um golpe mais rápido.", plural(delay), plural(late - delay))
+                lines[2] = string.format(tr("You waited %s, but even with perfect timing you would be %s short: this link needs a counter hit, Drive Rush or a faster move.", "Você esperou %s, mas mesmo no tempo perfeito faltariam %s: esse link pede counter hit, Drive Rush ou um golpe mais rápido."), fr(delay), fr(late - delay))
             else
-                lines[2] = "Você apertou no tempo certo. Esse link pede counter hit, Drive Rush ou um golpe mais rápido."
+                lines[2] = tr("Your timing was right. This link needs a counter hit, Drive Rush or a faster move.", "Você apertou no tempo certo. Esse link pede counter hit, Drive Rush ou um golpe mais rápido.")
             end
         end
-        push_event({ type = "caiu", kind = "tarde", title = "COMBO CAIU: " .. seq_text(d.seq, cur.start) .. " > " .. move_name(cur.id), lines = lines, color = "bad" })
+        push_event({ type = "drop", kind = "late", title = tr("COMBO DROPPED: ", "COMBO CAIU: ") .. seq_text(d.seq, cur.start) .. " > " .. move_name(cur.id), lines = lines, color = "bad" })
         return
     end
 
     if i - d.r < 14 then return end
     core.drop = nil
-    -- Nenhum contato: saiu algo que nao alcancou, ou o botao foi apertado cedo?
+    -- No contact: did a move miss, or was the button pressed too early?
     local cur
     for n = #core.acts, 1, -1 do
         local a = core.acts[n]
@@ -511,8 +530,8 @@ local function step_drop(f)
     end
     if cur then
         if cur.main and cur.main > 0 and cur.start + cur.main <= d.r - 1 then
-            push_event({ type = "caiu", kind = "longe", title = "COMBO CAIU: " .. seq_text(d.seq, cur.start) .. " > " .. move_name(cur.id), color = "bad",
-                lines = { string.format("O %s saiu a tempo, mas não alcançou.", move_name(cur.id)), "Você estava longe: chegue mais perto ou troque por um golpe mais longo." } })
+            push_event({ type = "drop", kind = "range", title = tr("COMBO DROPPED: ", "COMBO CAIU: ") .. seq_text(d.seq, cur.start) .. " > " .. move_name(cur.id), color = "bad",
+                lines = { string.format(tr("%s came out in time but did not reach.", "O %s saiu a tempo, mas não alcançou."), move_name(cur.id)), tr("You were too far away: get closer or use a longer move.", "Você estava longe: chegue mais perto ou troque por um golpe mais longo.") } })
         end
         return
     end
@@ -525,12 +544,12 @@ local function step_drop(f)
                 for _, r in ipairs(c.rels) do
                     local since = q - r.i + 1
                     local out = last_action(n == 1 and is_boom or is_fk, i)
-                    if out and out.start >= q then return end      -- saiu; so nao acertou
+                    if out and out.start >= q then return end      -- it came out, it just did not hit
                     if not r.consumed and r.val >= c.ok and since >= 1 and since <= c.max then
-                        local what, btn = n == 1 and "Sonic Boom" or "Flash Kick", n == 1 and "soco" or "chute"
-                        push_event({ type = "caiu", kind = "sem_direcao", title = "COMBO CAIU: " .. seq_text(d.seq, i) .. " > (" .. what .. ")", color = "bad",
-                            lines = { string.format("O %s não saiu. O charge estava cheio e o %s entrou a tempo (%s de %df).", what, btn, plural(since), c.max),
-                                      string.format("Mas a direção era %s. O %s pede %s na hora do %s.", DIR_NAMES[h.d] or h.d, what, n == 1 and "frente (6)" or "cima (8)", btn) } })
+                        local what, btn = n == 1 and "Sonic Boom" or "Flash Kick", n == 1 and tr("punch", "soco") or tr("kick", "chute")
+                        push_event({ type = "drop", kind = "no_direction", title = tr("COMBO DROPPED: ", "COMBO CAIU: ") .. seq_text(d.seq, i) .. " > (" .. what .. ")", color = "bad",
+                            lines = { string.format(tr("The %s did not come out. The charge was full and the %s was in time (%s of %df).", "O %s não saiu. O charge estava cheio e o %s entrou a tempo (%s de %df)."), what, btn, fr(since), c.max),
+                                      string.format(tr("But the direction was %s. %s needs %s when you press the %s.", "Mas a direção era %s. O %s pede %s na hora do %s."), dir_name(h.d), what, dir_name(n == 1 and "6" or "8"), btn) } })
                         return
                     end
                 end
@@ -540,9 +559,9 @@ local function step_drop(f)
             local edge = h.btn & ~g.btn & (P_MASK | K_MASK)
             local left = h.mg - h.af
             if edge ~= 0 and is_attack(h.act) and h.hs == 0 and left > 4 and left < 25 then
-                push_event({ type = "caiu", kind = "cedo", title = "COMBO CAIU: " .. seq_text(d.seq, i), color = "bad",
-                    lines = { string.format("Você apertou cedo: ainda faltavam %s para o %s acabar.", plural(math.floor(left)), move_name(h.act)),
-                              string.format("O jogo só guarda o botão por 4f. Aperte %s depois.", plural(math.floor(left - 4))) } })
+                push_event({ type = "drop", kind = "early", title = tr("COMBO DROPPED: ", "COMBO CAIU: ") .. seq_text(d.seq, i), color = "bad",
+                    lines = { string.format(tr("You pressed too early: there were still %s until %s ended.", "Você apertou cedo: ainda faltavam %s para o %s acabar."), fr(math.floor(left)), move_name(h.act)),
+                              string.format(tr("The game only remembers the button for 4f. Press %s later.", "O jogo só guarda o botão por 4f. Aperte %s depois."), fr(math.floor(left - 4))) } })
                 return
             end
         end
@@ -574,7 +593,7 @@ local function feed(f)
     if f.sa then track_charge(core.sa, f.sa.cur, f.sa.ok, f.sa.max, changed and (is_sa1(f.act) or is_sa3(f.act))) end
     if core.sb.rel and core.sb.rel.i == i and core.sb.rel.val >= 20 then core.sb_big = core.sb.rel end
 
-    -- contato: acerto novo ou bloqueio novo
+    -- contact: a new hit or a new block
     if pr and ((f.cc > pr.cc) or (f.cc >= 1 and pr.cc == 0) or (f.obs > 0 and f.obs > pr.obs) or (f.ohs > pr.ohs)) then
         core.last_contact = i
     end
@@ -599,7 +618,7 @@ local function feed(f)
     end
     step_drop(f)
 
-    if on_ready and pr then            -- no primeiro quadro apos um reset nao avisa
+    if on_ready and pr then            -- stay silent on the first frame after a reset
         local b, k = core.sb.just_ready, core.fk.just_ready
         if b or k then on_ready(b, k, f.cc > 0) end
     end
@@ -607,12 +626,12 @@ local function feed(f)
 end
 
 -- ---------------------------------------------------------------------------
--- LEITURA DO JOGO
--- Regras para nao derrubar o jogo (inclusive em versoes antigas do REFramework):
---   * a leitura so LE campos; o unico pedido feito ao jogo e tocar um som (secao SOM)
---   * nenhum sdk.hook
---   * nao guarda objetos do jogo de um quadro para o outro (so os contadores de charge)
---   * espera a luta estar rodando de forma estavel antes de ler os personagens
+-- READING THE GAME
+-- Rules that keep the game stable, also on old REFramework builds:
+--   * only READ fields; the single request made to the game is to play a sound
+--   * no sdk.hook
+--   * keep no game objects between frames (only the charge counters)
+--   * wait until the fight is running steadily before reading the characters
 -- ---------------------------------------------------------------------------
 local gBattle
 local game = { idx = nil, active = false, timer = nil, mode = 0, mode_wait = 0, charges = nil, charge_wait = 0, paused = false }
@@ -632,7 +651,7 @@ local function num(v)
 end
 local function int(v) return math.floor(num(v)) end
 
--- numero de ponto fixo do jogo (16.16)
+-- the game's fixed-point number (16.16)
 local use_text = false
 local function fix(v)
     if type(v) == "number" then return v end
@@ -652,7 +671,7 @@ local function battle(name)
 end
 local function singleton(name) return sdk.get_managed_singleton(name) end
 
-local ALLOWED = { [2] = true, [6] = true, [10] = true, [24] = true }  -- treino, guia/trials, treino do WT, replay
+local ALLOWED = { [2] = true, [6] = true, [10] = true, [24] = true }  -- training, guide/trials, World Tour training, replay
 local BLOCKED = { [14]=true,[15]=true,[16]=true,[17]=true,[18]=true,[19]=true,[25]=true,[28]=true,[29]=true }
 
 local MODE_READERS = {
@@ -685,7 +704,7 @@ local function find_guile(sPlayer)
     if is_g(1) then return 1 end
 end
 
--- Descobre quais entradas de charge sao do Boom, Flash Kick e Super
+-- Finds which charge entries belong to Sonic Boom, Flash Kick and Super
 local function read_charges(idx)
     local infos = battle("Command").StorageData.UserEngines[idx].m_charge_infos
     local list, dump = {}, {}
@@ -701,7 +720,7 @@ local function read_charges(idx)
             if not item.max or item.max <= 0 then item.max = int(v.keep_frame) end
             if item.ok <= 0 then item.ok = 45 end
             list[id] = item
-            dump[#dump + 1] = { id = id, ok = item.ok, janela = item.max, tecla = item.flags or -1 }
+            dump[#dump + 1] = { id = id, ok = item.ok, window = item.max, key = item.flags or -1 }
         end
     end
     local function lowest(flag, ids)
@@ -713,7 +732,7 @@ local function read_charges(idx)
         return best
     end
     local out = { sb = lowest(4, { 0, 2 }), fk = lowest(2, { 5, 6 }), sa = list[8] or list[9] }
-    for _, it in pairs(list) do   -- reserva: 12f = Flash Kick, 10f = Boom
+    for _, it in pairs(list) do   -- fallback: 12f = Flash Kick, 10f = Sonic Boom
         if not out.fk and it.max == 12 then out.fk = it end
         if not out.sb and it.max == 10 then out.sb = it end
     end
@@ -730,12 +749,12 @@ local now_engine, now_op, now_idx
 local function f_op_action() return now_op.mpActParam.ActionPart._Engine:get_ActionID() end
 local function f_main() return now_engine.mParam.action.ActionFrame.MainFrame end
 read_main = function()
-    once("primeira leitura de startup")
+    once("first startup read")
     local ok, m = pcall(f_main)
     return ok and num(m) or nil
 end
 count_shots = function()
-    once("primeira contagem de projéteis")
+    once("first projectile count")
     local n = 0
     pcall(function()
         for _, o in pairs(battle("Work").Global_work) do
@@ -753,10 +772,11 @@ local function read_frame(sPlayer, idx)
     local abs_in, rel_in = int(me.pl_input_new), int(me.pl_sw_new)
     local raw = abs_in | rel_in
     local right = (int(me.BitValue) & 128) == 128
-    -- o absoluto (4 esquerda, 8 direita) convertido para o mesmo formato: 8 = tras, 4 = frente
+    -- pl_sw_new is already relative to the side (8 = back, 4 = forward);
+    -- pl_input_new is absolute (4 = left, 8 = right), so convert it
     local a, b = abs_in & 12, rel_in & 12
     if right and (a == 4 or a == 8) then a = 12 - a end
-    -- confere com o proprio charge: enquanto ele carrega, tras esta segurado
+    -- check against the charge itself: while it grows, back is being held
     local sb = game.charges.sb and int(game.charges.sb.obj.charge_frame) or 0
     if sb > 0 and sb >= (game.sb_last or 0) then
         if b == 8 then dir_score.rel = dir_score.rel + 1 end
@@ -770,14 +790,14 @@ local function read_frame(sPlayer, idx)
     local team = battle("Team")
     local af, mg = eng:get_ActionFrame(), eng:get_MarginFrame()
     local af_n = fix(af)
-    -- confere se a leitura direta anda; se ficar sempre em zero, usa o texto do jogo
+    -- if the direct read never moves, fall back to the text form
     if not use_text then
         game.af_max = math.max(game.af_max or 0, af_n)
         game.af_seen = (game.af_seen or 0) + 1
         if game.af_seen == 200 then
             use_text = game.af_max <= 0
-            diag.quadro_direto = { maximo = game.af_max, usa_texto = use_text }
-            diag.direcao = { relativo = dir_score.rel, absoluto = dir_score.abs }
+            diag.action_frame = { max = game.af_max, uses_text = use_text }
+            diag.direction = { relative = dir_score.rel, absolute = dir_score.abs }
             diag_dirty = true
         end
     end
@@ -794,62 +814,63 @@ local function read_frame(sPlayer, idx)
 end
 
 -- ---------------------------------------------------------------------------
--- CAIXA-PRETA: se o jogo cair, a ultima etapa fica gravada
+-- CRASH RECORDER: if the game closes, the last step stays on disk
 -- ---------------------------------------------------------------------------
-local trace = { versao = VERSION, iniciando = false, etapa = "carregado", segundos = 0 }
+local trace = { version = VERSION, starting = false, step = "loaded", seconds = 0 }
 local start_crashed, sound_crashed = false, false
 do
     local ok, old = pcall(json.load_file, TRACE_FILE)
     if ok and type(old) == "table" then
         pcall(json.dump_file, TRACE_OLD_FILE, old)
-        if old.iniciando == true and old.versao == VERSION then   -- caiu enquanto o mod iniciava: nao tenta de novo sozinho
+        if old.starting == true and old.version == VERSION then   -- closed while the mod was starting: do not retry alone
             start_crashed = true
             cfg.enabled = false
             save_cfg()
         end
-        if old.som_em_teste == true then     -- caiu logo apos o primeiro som do jogo: usa o programa a parte
+        if old.testing_sound == true then    -- closed right after the first sound: turn the sound off
             sound_crashed = true
-            cfg.sound_source = 2
+            cfg.sound = false
             save_cfg()
         end
     end
 end
 local trace_next, start_left, start_until = 0, 0, nil
 local function write_trace(step)
-    trace.etapa = step or trace.etapa
-    trace.segundos = math.floor(os.clock())
-    trace.quadro, trace.modo, trace.ativo = core.i, game.mode, game.active
-    trace.janela = cfg.window
-    trace.direcao = dir_score.rel .. "/" .. dir_score.abs
+    trace.step = step or trace.step
+    trace.seconds = math.floor(os.clock())
+    trace.frame, trace.mode, trace.active = core.i, game.mode, game.active
+    trace.window = cfg.window
+    trace.direction = dir_score.rel .. "/" .. dir_score.abs
     pcall(json.dump_file, TRACE_FILE, trace)
 end
--- grava antes da primeira vez de cada coisa na sessao
+-- saves a note before doing something for the first time in the session
 local done_once = {}
 once = function(name)
     if done_once[name] then return end
     done_once[name] = true
-    write_trace("antes de: " .. name)
+    write_trace("before: " .. name)
 end
--- nos primeiros quadros grava cada etapa antes de executar
+-- during the first frames saves each step before running it
 local function step(name)
     if start_left > 0 then write_trace(name) end
 end
 
 -- ---------------------------------------------------------------------------
--- SOM: 1 = efeitos do proprio jogo; 2 = programa a parte (reframework/guile_som)
--- No modo 1 o pedido entra numa fila e toca uma vez, fora da leitura da luta.
--- So chama as funcoes do jogo se elas tiverem o formato esperado.
+-- SOUND: uses the game's own effects. The request goes to a queue and plays
+-- once, outside the fight reading. The game functions are only called when
+-- they have the expected signature.
+-- (Playback steps learned from alphazolam's MMDK, MIT license.)
 -- ---------------------------------------------------------------------------
-local SFX = {
-    { 18203, "Brilho do Boom perfeito" },
-    { 18212, "Brilho do Flash Kick perfeito" },
-    { 400,   "Golpe leve" },
-    { 402,   "Golpe forte" },
-    { 320,   "Impacto de queda" },
-    { 18200, "Sonic Boom" },
+local SFX = {                        -- { id, English, Portuguese }
+    { 297,   "Default", "Padrão" },
+    { 18203, "Perfect Sonic Boom shine", "Brilho do Boom perfeito" },
+    { 18212, "Perfect Flash Kick shine", "Brilho do Flash Kick perfeito" },
+    { 400,   "Light attack", "Golpe leve" },
+    { 402,   "Heavy attack", "Golpe forte" },
+    { 320,   "Knockdown impact", "Impacto de queda" },
+    { 18200, "Sonic Boom", "Sonic Boom" },
 }
-local snd = { n = 0, helper = nil, last = nil, seen = 0, check = 0,
-              queue = nil, map = nil, ids = {}, pick = 1, status = "ainda não tocou", clear_at = nil, fails = 0, off = false }
+local snd = { queue = nil, map = nil, ids = {}, pick = 1, status = nil, clear_at = nil, fails = 0, off = false }
 
 local function component(go, name)
     return go:call("getComponent(System.Type)", sdk.typeof(name))
@@ -878,8 +899,8 @@ local function sound_methods(box)
         end
         td = td:get_parent_type()
     end
-    diag.sound.funcoes = found
-    diag.sound.formato_ok = (create ~= nil and trigger ~= nil)
+    diag.sound.functions = found
+    diag.sound.signature_ok = (create ~= nil and trigger ~= nil)
     diag_dirty = true
     return create, trigger
 end
@@ -891,7 +912,7 @@ local function sound_setup(idx)
     local ok_go, inner = pcall(function() return ref:get_GameObject() end)
     local box = component(ok_go and inner or ref, "app.sound.SoundContainerApp")
     local create, trigger = sound_methods(box)
-    if not create or not trigger then error("as funções de som do jogo têm outro formato", 0) end
+    if not create or not trigger then error(tr("the game's sound functions have a different signature", "as funções de som do jogo têm outro formato"), 0) end
     local map, ids = {}, {}
     for _, e in pairs(box:get_RequestRefTable().SeRequestDataDictionary._entries) do
         local r = e and e.value
@@ -913,24 +934,24 @@ local function sound_setup(idx)
     snd.map, snd.index, snd.ids = map, index, ids
     snd.pick = math.min(snd.pick, math.max(1, #ids))
     diag.sound.total = #ids
-    if cfg.sfx_number > 0 then
-        local id = ids[cfg.sfx_number]
-        diag.sound.escolhido = { numero = cfg.sfx_number, id = id or -1, existe_id_igual_ao_numero = map[cfg.sfx_number] ~= nil }
-        if id then cfg.sfx_boom, cfg.sfx_fk, snd.pick = id, id, cfg.sfx_number end
-        cfg.sfx_number = 0
-        save_cfg()
-    end
     diag_dirty = true
 end
 
-local function play_now(what)      -- "boom", "flash" ou o id de um som
+local function play_now(what)      -- "boom", "flash" or a sound id
     if not snd.map or player_object(game.idx):get_address() ~= snd.addr then sound_setup(game.idx) end
     local id = what == "boom" and cfg.sfx_boom or what == "flash" and cfg.sfx_fk or what
     local trig = snd.map[id]
     local info = trig and snd.index[trig]
-    if not info then error("o som " .. id .. " não existe neste Guile", 0) end
+    if not info and type(what) == "string" then      -- sound missing in this game version: use another one
+        for _, s in ipairs(SFX) do
+            trig = snd.map[s[1]]
+            info = trig and snd.index[trig]
+            if info then id = s[1]; break end
+        end
+    end
+    if not info then error(string.format(tr("sound %s does not exist here", "o som %s não existe aqui"), tostring(id)), 0) end
     local req = snd.create:call(snd.box, info.n, snd.obj, snd.obj, info.hash, false, false, 0, 0, nil, nil)
-    if req == nil then error("o jogo não criou o pedido de som", 0) end
+    if req == nil then error(tr("the game did not create the sound request", "o jogo não criou o pedido de som"), 0) end
     req:add_ref()
     req["<Container>k__BackingField"] = snd.box
     snd.trigger:call(snd.box, req)
@@ -940,60 +961,37 @@ end
 local function pump_sound()
     local now = os.clock()
     if snd.clear_at and now >= snd.clear_at then
-        snd.clear_at, trace.som_em_teste = nil, false
-        write_trace("estável")
+        snd.clear_at, trace.testing_sound = nil, false
+        write_trace("stable")
     end
     local id = snd.queue
     if not id or not game.active or not game.charges then return end
     snd.queue = nil
     if snd.off then return end
-    if not snd.tested then               -- primeiro som da sessao: marca antes, desmarca 3 s depois
-        snd.tested, trace.som_em_teste, snd.clear_at = true, true, now + 3
-        write_trace("tocando o primeiro som do jogo")
+    if not snd.tested then               -- first sound of the session: mark it, unmark 3 s later
+        snd.tested, trace.testing_sound, snd.clear_at = true, true, now + 3
+        write_trace("playing the first sound")
     end
     local ok, err = pcall(play_now, id)
     if ok then
-        snd.fails, snd.status = 0, "tocou o som " .. tostring(err)
-        diag.sound.tocou = (diag.sound.tocou or 0) + 1
+        snd.fails, snd.status = 0, tr("played sound ", "tocou o som ") .. tostring(err)
+        diag.sound.played = (diag.sound.played or 0) + 1
     else
-        snd.map, snd.fails, snd.status = nil, snd.fails + 1, "não tocou: " .. tostring(err)
+        snd.map, snd.fails, snd.status = nil, snd.fails + 1, tr("did not play: ", "não tocou: ") .. tostring(err)
         if snd.fails >= 3 then snd.off = true end
-        note_error("som", err)
+        note_error("sound", err)
     end
 end
 
-local function ring_file(kind)
-    snd.n = snd.n + 1
-    pcall(json.dump_file, "guile_som_" .. kind .. ".json", { n = snd.n })
-end
-local function game_sound(id)
+local function game_sound(id)       -- "boom", "flash" or a sound id
     snd.queue = id
-    if not game.active then snd.status = "entre no treino com o Guile para ouvir" end
-end
-local function ring(kind)      -- "boom" ou "flash"
-    if cfg.sound_source == 2 then return ring_file(kind) end
-    game_sound(kind)
-end
--- O programa de som atualiza um arquivo a cada segundo; se parou, esta fechado
-local function helper_running()
-    local now = os.clock()
-    if now >= snd.check then
-        snd.check = now + 1.5
-        local ok, t = pcall(json.load_file, "guile_som_ativo.json")
-        local n = ok and type(t) == "table" and t.n or nil
-        if n ~= nil and n ~= snd.last then
-            if snd.last ~= nil then snd.seen = now end
-            snd.last = n
-        end
-        snd.helper = snd.seen > 0 and now - snd.seen < 5
-    end
-    return snd.helper
+    if not game.active then snd.status = tr("enter Training with Guile to hear it", "entre no treino com o Guile para ouvir") end
 end
 
 on_ready = function(boom, fk, in_combo)
     if not cfg.sound or (cfg.sound_combo and not in_combo) then return end
-    if boom and cfg.sound_boom then ring("boom")
-    elseif fk and cfg.sound_fk then ring("flash") end
+    if boom and cfg.sound_boom then game_sound("boom")
+    elseif fk and cfg.sound_fk then game_sound("flash") end
 end
 
 -- ---------------------------------------------------------------------------
@@ -1005,11 +1003,11 @@ local function deactivate()
         game.active, game.idx, game.timer, game.charges = false, nil, nil, nil
         now_engine, now_op = nil, nil
         snd.map, snd.box, snd.obj, snd.queue = nil, nil, nil, nil
-        write_trace("fora do treino")
+        write_trace("outside training")
     end
     game.timer, game.steady = nil, 0
-    if trace.iniciando then
-        trace.iniciando, start_left, start_until = false, 0, nil
+    if trace.starting then
+        trace.starting, start_left, start_until = false, 0, nil
         write_trace()
     end
 end
@@ -1020,18 +1018,18 @@ local function flush_log(force)
     log_dirty = nil
     local out = {}
     for n, e in ipairs(events) do
-        out[n] = { i = e.i, tipo = e.type, motivo = e.kind, titulo = e.title, texto = e.lines, quadros = e.type ~= "ok" and e.frames or nil }
+        out[n] = { i = e.i, type = e.type, reason = e.kind, title = e.title, text = e.lines, frames = e.type ~= "ok" and e.frames or nil }
     end
-    pcall(json.dump_file, LOG_FILE, { versao = VERSION, formato = "quadro|direcao|botoes|acao/quadro|boom|flash|combo|hitstun|hitstop", avisos = out })
+    pcall(json.dump_file, LOG_FILE, { version = VERSION, format = "frame|direction|buttons|action/frame|boom|flash|combo|hitstun|hitstop", events = out })
 end
 
 local function read_pause() return singleton("app.PauseManager"):get_field("_CurrentPauseTypeBit") end
 local function read_timer() return battle("Game").stage_timer end
 
--- RESET DO TREINO: limpa a explicacao da tela e recomeca a analise do zero.
--- O contador da luta nem sempre volta, entao confere varios sinais.
-local cards_after = 0                    -- so mostra avisos criados depois desta hora
-local reset_seen = { contador = 0, pedido = 0, salto = 0, corte = 0 }
+-- TRAINING RESET: clears the explanations and restarts the analysis.
+-- Checks several signals, because one alone could miss a reset.
+local cards_after = 0                    -- only show explanations created after this time
+local reset_seen = { timer = 0, request = 0, jump = 0, cut = 0 }
 local function on_reset(why)
     reset_seen[why] = reset_seen[why] + 1
     trace.resets = reset_seen
@@ -1048,13 +1046,13 @@ local function idle_op()
 end
 local function find_reset(f, pr, jump)
     if not pr or is_sa3(f.act) or is_sa3(pr.act) then return nil end
-    -- salto: em luta normal ninguem anda mais de 0,6 em um quadro
+    -- jump: in a real match nobody moved more than 0.6 in one frame
     local limit = 1.0 + 0.6 * math.max(0, jump - 1)
-    if math.abs(f.x - pr.x) > limit or math.abs(f.ox - pr.ox) > limit then return "salto" end
-    -- corte: golpe ou hitstun interrompido no meio, com os dois parados em seguida
+    if math.abs(f.x - pr.x) > limit or math.abs(f.ox - pr.ox) > limit then return "jump" end
+    -- cut: a move or hitstun interrupted midway, with both players idle right after
     local cut_me  = is_attack(pr.act) and pr.mg > 0 and pr.af < pr.mg - 3 and f.act <= 4
     local cut_op  = pr.ohs > 3 and f.ohs == 0 and f.act <= 4
-    if (cut_me or cut_op) and idle_op() then return "corte" end
+    if (cut_me or cut_op) and idle_op() then return "cut" end
 end
 
 local function tick()
@@ -1071,11 +1069,11 @@ local function tick()
     if game.active then
         local rok, asked = pcall(read_refresh)
         asked = rok and asked
-        if asked and not game.asked then on_reset("pedido") end
+        if asked and not game.asked then on_reset("request") end
         game.asked = asked
     end
 
-    -- so comeca depois de 1,5 s de luta rodando sem parar (evita ler durante o carregamento)
+    -- start only after 1.5 s of steady fight (avoids reading while loading)
     local ok, t = pcall(read_timer)
     if not ok or t == nil then return end
     t = int(t)
@@ -1086,12 +1084,12 @@ local function tick()
             bit = pok and bit ~= nil and int(bit) or 64
             game.paused = not (bit == 64 or bit == 2112 or bit == 0)
         end
-        return                                      -- luta parada: nao conta quadro
+        return                                      -- fight frozen: do not count the frame
     end
     local jump = game.timer and (t - game.timer) or 1
     game.timer, game.paused = t, false
-    if jump < 0 or jump > 4 then                    -- posicao resetada / novo round
-        on_reset("contador")
+    if jump < 0 or jump > 4 then                    -- position reset / new round
+        on_reset("timer")
         game.charges = nil
         game.steady = 0
         return
@@ -1101,15 +1099,15 @@ local function tick()
 
     if not game.active then
         start_left, start_until = 4, os.clock() + 6
-        trace.iniciando = true
-        cards_after = os.clock()          -- nada de avisos de uma sessao anterior
-        write_trace("lendo os personagens")
+        trace.starting = true
+        cards_after = os.clock()          -- nothing left from an earlier session
+        write_trace("reading the characters")
     end
     local sPlayer = battle("Player")
     if not sPlayer or not sPlayer.mcPlayer or not sPlayer.mcPlayer[0] or not sPlayer.mcPlayer[0].mpActParam then return deactivate() end
     local idx = find_guile(sPlayer)
     if not idx then
-        trace.etapa = "sem Guile na luta"
+        trace.step = "no Guile in the fight"
         return deactivate()
     end
     if game.idx ~= idx or not game.active then
@@ -1120,16 +1118,16 @@ local function tick()
     game.charge_wait = game.charge_wait - 1
     if game.charge_wait <= 0 or not game.charges then
         game.charge_wait = 60
-        step("lendo os charges")
+        step("reading the charges")
         game.charges = read_charges(idx)
     end
-    step("lendo o quadro")
+    step("reading the frame")
     local f = read_frame(sPlayer, idx)
     local why = find_reset(f, core.prev, jump)
     if why then on_reset(why) end
-    step("analisando")
+    step("analyzing")
     feed(f)
-    step("desenhando")
+    step("drawing")
     if start_left > 0 then start_left = start_left - 1 end
 end
 
@@ -1138,16 +1136,16 @@ local function housekeeping()
     if cfg_dirty_at and now - cfg_dirty_at > 0.7 then cfg_dirty_at = nil; save_cfg() end
     flush_log(false)
     if start_until and now >= start_until then
-        start_until, trace.iniciando = nil, false
-        write_trace("estável")
+        start_until, trace.starting = nil, false
+        write_trace("stable")
     elseif game.active and now >= trace_next then
         trace_next = now + 5
-        write_trace(not start_until and "estável" or nil)
+        write_trace(not start_until and "stable" or nil)
     end
 end
 
 -- ---------------------------------------------------------------------------
--- DESENHO
+-- DRAWING
 -- ---------------------------------------------------------------------------
 local C = {  -- 0xAABBGGRR
     bg = 0xC0181410, line = 0xFF5A5048, text = 0xFFF2F2F2,
@@ -1161,12 +1159,12 @@ local function tx(s)
     return (s:gsub("[\xC3][\x80-\xBF]", ACCENTS))
 end
 
--- FONTE: em versoes antigas do REFramework, cada tamanho carregado sem faixa de
--- letras inclui chines, japones e coreano inteiros. Dois ou tres tamanhos ja
--- passam do limite de textura do DirectX 12 (16384) e o jogo fecha. Por isso:
---   * uma unica fonte, so com letras latinas
---   * carregada aqui, na abertura do script, nunca durante a luta
--- Versoes novas aceitam o tamanho direto e nao precisam carregar nada.
+-- FONT: on old REFramework builds every font size loaded without a glyph range
+-- brings the whole Chinese, Japanese and Korean sets. Two or three sizes go over
+-- the DirectX 12 texture limit (16384) and the game closes. So:
+--   * a single font, Latin letters only
+--   * loaded here, when the script opens, never during the fight
+-- New builds take the size directly and need no loading.
 local BASE_PX = 20
 local has_size_api = imgui.push_font_size ~= nil
 local font_px, font_id = BASE_PX, nil
@@ -1180,7 +1178,7 @@ do
     font_px = math.max(12, math.min(60, math.floor(BASE_PX * h / 1080 * cfg.scale + 0.5)))
     if not has_size_api then
         local ok, f = pcall(imgui.load_font, nil, font_px, { 0x0020, 0x00FF, 0 })
-        if ok then font_id = f else note_error("fonte", f) end
+        if ok then font_id = f else note_error("font", f) end
     end
 end
 local function with_font(fn)
@@ -1212,11 +1210,11 @@ local function draw_bar(label, c, x, y, w, h, u)
     local left, status, color = window_left(c), nil, C.text
     local ratio, fill = math.min(1, c.cur / c.ok), C.fill
     if left > 0 then
-        ratio, fill, status = left / c.max, C.window, "SOLTOU: " .. left .. "f"
+        ratio, fill, status = left / c.max, C.window, tr("RELEASED: ", "SOLTOU: ") .. left .. "f"
     elseif c.cur >= c.ok then
-        fill, status = C.ready, "PRONTO"
+        fill, status = C.ready, tr("READY", "PRONTO")
     elseif c.rel and not c.rel.consumed and c.rel.val >= 20 and c.rel.val < c.ok and c.cur < 15 and core.i - c.rel.i < 45 then
-        status, color = "faltou " .. (c.ok - c.rel.val) .. "f", C.bad
+        status, color = string.format(tr("%df short", "faltou %df"), c.ok - c.rel.val), C.bad
     else
         status = c.cur .. " / " .. c.ok
     end
@@ -1227,7 +1225,7 @@ local function draw_bar(label, c, x, y, w, h, u)
     text(s, x + w - width(s) - 8 * u, y + 3 * u, color)
 end
 
--- Escolhe os cartoes: um acerto nunca tira uma explicacao de erro da tela
+-- Picks the cards: a success never pushes an explained mistake off the screen
 local function pick_cards()
     local out, left, now = {}, cfg.max_cards, os.clock()
     for pass = 1, 2 do
@@ -1248,7 +1246,7 @@ local function draw_hud()
     if ds.y >= 600 and math.abs(ds.y - cfg.screen_h) > 1 then cfg.screen_h = math.floor(ds.y); cfg_dirty_at = os.clock() end
     if has_size_api then font_px = math.max(12, math.min(60, math.floor(BASE_PX * ds.y / 1080 * cfg.scale + 0.5))) end
 
-    local u = font_px / BASE_PX       -- tudo acompanha o tamanho real da letra
+    local u = font_px / BASE_PX       -- everything follows the real letter size
     local w, h, gap = 300 * u, 28 * u, 10 * u
     local x0, y = cfg.x * ds.x - w - gap / 2, cfg.y * ds.y
 
@@ -1271,7 +1269,7 @@ local function draw_hud()
         if visible_cards[e] then
             local key = cw .. (cfg.no_accents and "a" or "b")
             if e.wrap_key ~= key or not e.wrap then
-                once("primeiro cartão de texto")
+                once("first text card")
                 e.wrap_key, e.wrap = key, { title = {}, body = {} }
                 with_font(function()
                     e.wrap.title = wrap(tx(e.title), cw - 24 * u)
@@ -1293,7 +1291,7 @@ local function draw_hud()
 end
 
 -- ---------------------------------------------------------------------------
--- JANELA DE OPCOES (separada do REFramework). F8 abre e fecha a qualquer hora.
+-- OPTIONS WINDOW (separate from REFramework). F8 opens and closes it at any time.
 -- ---------------------------------------------------------------------------
 local VK_F8 = 0x77
 local win = { pinned = false, f8 = false }
@@ -1315,89 +1313,82 @@ local function slide(label, key, lo, hi, is_int)
     local ch, v = fn(tx(label), cfg[key], lo, hi)
     if ch then cfg[key] = v; changed_cfg() end
 end
--- Cada secao fecha a propria arvore mesmo se algo falhar
+-- Each section closes its own tree even if something fails
 local function section(label, fn)
     if imgui.tree_node(tx(label)) then
         local ok, err = pcall(fn)
         imgui.tree_pop()
-        if not ok then note_error("janela/" .. label, err) end
+        if not ok then note_error("window/" .. label, err) end
     end
 end
 local function pick_sound(label, key)
     local cur, names = nil, {}
     for n, s in ipairs(SFX) do
-        names[n] = tx(s[2])
+        names[n] = tx(tr(s[2], s[3]))
         if s[1] == cfg[key] then cur = n end
     end
     if not cur then
-        local label = "Som " .. cfg[key]
-        for n, id in ipairs(snd.ids) do if id == cfg[key] then label = tx("Nº " .. n .. " da lista") end end
-        names[#names + 1] = label
+        local other = tr("Sound ", "Som ") .. cfg[key]
+        for n, id in ipairs(snd.ids) do
+            if id == cfg[key] then other = string.format(tr("No. %d on the list", "Nº %d da lista"), n) end
+        end
+        names[#names + 1] = tx(other)
         cur = #names
     end
     local ch, v = imgui.combo(tx(label), cur, names)
     if ch and SFX[v] and SFX[v][1] ~= cfg[key] then cfg[key] = SFX[v][1]; changed_cfg(); game_sound(cfg[key]) end
 end
 local function sec_browse()
-    if #snd.ids == 0 then imgui.text(tx("Toque um som primeiro para carregar a lista.")); return end
-    local ch, v = imgui.slider_int(tx("Número"), snd.pick, 1, #snd.ids)
+    if #snd.ids == 0 then imgui.text(tx(tr("Play a sound first to load the list.", "Toque um som primeiro para carregar a lista."))); return end
+    local ch, v = imgui.slider_int(tx(tr("Number", "Número")), snd.pick, 1, #snd.ids)
     if ch then snd.pick = math.max(1, math.min(#snd.ids, v)) end
-    if imgui.button("< Anterior") then snd.pick = math.max(1, snd.pick - 1); game_sound(snd.ids[snd.pick]) end
+    if imgui.button(tr("< Previous", "< Anterior")) then snd.pick = math.max(1, snd.pick - 1); game_sound(snd.ids[snd.pick]) end
     imgui.same_line()
-    if imgui.button("Ouvir") then game_sound(snd.ids[snd.pick]) end
+    if imgui.button(tr("Listen", "Ouvir")) then game_sound(snd.ids[snd.pick]) end
     imgui.same_line()
-    if imgui.button(tx("Próximo >")) then snd.pick = math.min(#snd.ids, snd.pick + 1); game_sound(snd.ids[snd.pick]) end
-    if imgui.button("Usar no Boom") then cfg.sfx_boom = snd.ids[snd.pick]; changed_cfg() end
+    if imgui.button(tx(tr("Next >", "Próximo >"))) then snd.pick = math.min(#snd.ids, snd.pick + 1); game_sound(snd.ids[snd.pick]) end
+    if imgui.button(tr("Use for Sonic Boom", "Usar no Boom")) then cfg.sfx_boom = snd.ids[snd.pick]; changed_cfg() end
     imgui.same_line()
-    if imgui.button("Usar no Flash Kick") then cfg.sfx_fk = snd.ids[snd.pick]; changed_cfg() end
-    imgui.text(tx("Som " .. snd.ids[snd.pick] .. ", " .. snd.pick .. " de " .. #snd.ids))
+    if imgui.button(tr("Use for Flash Kick", "Usar no Flash Kick")) then cfg.sfx_fk = snd.ids[snd.pick]; changed_cfg() end
+    imgui.text(tx(string.format(tr("Sound %d, %d of %d", "Som %d, %d de %d"), snd.ids[snd.pick], snd.pick, #snd.ids)))
 end
 local function sec_sound()
     if sound_crashed then
-        imgui.text(tx("O jogo fechou logo depois do primeiro som na última vez."))
-        imgui.text(tx("Por segurança, troquei para o programa à parte."))
+        imgui.text(tx(tr("The game closed right after the first sound last time.", "O jogo fechou logo depois do primeiro som na última vez.")))
+        imgui.text(tx(tr("The sound was turned off to be safe.", "Por segurança, o som foi desligado.")))
     end
-    check("Avisar com som", "sound")
-    local ch, v = imgui.combo("Origem", cfg.sound_source, { "Som do jogo", tx("Programa à parte") })
-    if ch then cfg.sound_source = v; sound_crashed = false; changed_cfg() end
-    check("Som do Sonic Boom", "sound_boom")
-    check("Som do Flash Kick", "sound_fk")
-    check("Tocar só durante combo", "sound_combo")
-    slide("Avisar antes (frames)", "lead", 0, 15, true)
-    if imgui.button("Testar Boom") then ring("boom") end
+    if check(tr("Play a sound when ready", "Avisar com som"), "sound") then sound_crashed = false end
+    check(tr("Sonic Boom sound", "Som do Sonic Boom"), "sound_boom")
+    check(tr("Flash Kick sound", "Som do Flash Kick"), "sound_fk")
+    check(tr("Only during a combo", "Tocar só durante combo"), "sound_combo")
+    slide(tr("Warn earlier (frames)", "Avisar antes (frames)"), "lead", 0, 15, true)
+    if imgui.button(tr("Test Sonic Boom", "Testar Boom")) then game_sound("boom") end
     imgui.same_line()
-    if imgui.button("Testar Flash Kick") then ring("flash") end
-    if cfg.sound_source == 1 then
-        pick_sound("Boom", "sfx_boom")
-        pick_sound("Flash Kick", "sfx_fk")
-        section("Ouvir todos os sons", sec_browse)
-        if snd.off then imgui.text(tx("Som do jogo desligado nesta sessão: falhou 3 vezes.")) end
-        imgui.text(tx("Situação: " .. snd.status))
-    elseif helper_running() then
-        imgui.text(tx("Programa de som: ligado."))
-    else
-        imgui.text(tx("Programa de som: desligado."))
-        imgui.text(tx("Abra 'Ligar som do Guile.bat' em reframework, pasta guile_som."))
-    end
+    if imgui.button(tr("Test Flash Kick", "Testar Flash Kick")) then game_sound("flash") end
+    pick_sound("Sonic Boom", "sfx_boom")
+    pick_sound("Flash Kick", "sfx_fk")
+    section(tr("Browse all sounds", "Ouvir todos os sons"), sec_browse)
+    if snd.off then imgui.text(tx(tr("Sound off for this session: it failed 3 times.", "Som desligado nesta sessão: falhou 3 vezes."))) end
+    imgui.text(tx(tr("Status: ", "Situação: ") .. (snd.status or tr("not played yet", "ainda não tocou"))))
 end
 local function sec_screen()
-    check("Barras de charge", "show_bars")
-    check("Barra dos supers", "show_super")
-    check("Explicações", "show_cards")
-    check("Mostrar também os acertos", "show_success")
-    check("Manter as explicações até reiniciar", "keep_cards")
-    if not cfg.keep_cards then slide("Tempo na tela (s)", "card_seconds", 2, 30, true) end
-    if imgui.button("Limpar a tela agora") then cards_after = os.clock() end
-    slide("Explicações por vez", "max_cards", 1, 5, true)
-    slide("Posição X", "x", 0.15, 0.85)
-    slide("Posição Y", "y", 0.0, 0.9)
-    slide("Tamanho", "scale", 0.6, 2.0)
-    if not has_size_api then imgui.text(tx("O tamanho muda na próxima vez que o jogo abrir.")) end
-    check("Sem acentos", "no_accents")
+    check(tr("Charge bars", "Barras de charge"), "show_bars")
+    check(tr("Super bar", "Barra dos supers"), "show_super")
+    check(tr("Explanations", "Explicações"), "show_cards")
+    check(tr("Show successes too", "Mostrar também os acertos"), "show_success")
+    check(tr("Keep explanations until reset", "Manter as explicações até reiniciar"), "keep_cards")
+    if not cfg.keep_cards then slide(tr("Time on screen (s)", "Tempo na tela (s)"), "card_seconds", 2, 30, true) end
+    if imgui.button(tr("Clear the screen now", "Limpar a tela agora")) then cards_after = os.clock() end
+    slide(tr("Explanations at once", "Explicações por vez"), "max_cards", 1, 5, true)
+    slide(tr("Position X", "Posição X"), "x", 0.15, 0.85)
+    slide(tr("Position Y", "Posição Y"), "y", 0.0, 0.9)
+    slide(tr("Size", "Tamanho"), "scale", 0.6, 2.0)
+    if not has_size_api then imgui.text(tx(tr("The size changes the next time the game opens.", "O tamanho muda na próxima vez que o jogo abrir."))) end
+    check(tr("No accents", "Sem acentos"), "no_accents")
 end
 local function sec_history()
-    if imgui.button(tx("Limpar")) then events = {}; log_dirty = os.clock(); flush_log(true) end
-    if #events == 0 then imgui.text(tx("Nada ainda.")) end
+    if imgui.button(tx(tr("Clear", "Limpar"))) then events = {}; log_dirty = os.clock(); flush_log(true) end
+    if #events == 0 then imgui.text(tx(tr("Nothing yet.", "Nada ainda."))) end
     for n, e in ipairs(events) do
         if n > 15 then break end
         imgui.text(tx(e.title))
@@ -1410,26 +1401,28 @@ end
 
 local function draw_window()
     if not window_visible() then return end
-    imgui.set_next_window_pos(Vector2f.new(60, 140), 4, Vector2f.new(0, 0))   -- 4 = so na primeira vez
+    imgui.set_next_window_pos(Vector2f.new(60, 140), 4, Vector2f.new(0, 0))   -- 4 = first use only
     imgui.set_next_window_size(Vector2f.new(460, 480), 4)
     local open = imgui.begin_window("Guile Charge Coach", true, 0)
     local ok, err = pcall(function()
-        if check("Mod ligado", "enabled") then start_crashed = false end
+        local lch, lv = imgui.combo("Language / Idioma", cfg.lang, { "English", tx("Português") })
+        if lch then cfg.lang = lv; snd.status = nil; changed_cfg() end
+        if check(tr("Mod on", "Mod ligado"), "enabled") then start_crashed = false end
         if start_crashed then
-            imgui.text(tx("O jogo fechou enquanto o mod iniciava na última vez."))
-            imgui.text(tx("Por segurança ele ficou desligado. Marque acima para tentar de novo."))
+            imgui.text(tx(tr("The game closed while the mod was starting last time.", "O jogo fechou enquanto o mod iniciava na última vez.")))
+            imgui.text(tx(tr("The mod was turned off to be safe. Tick the box above to try again.", "Por segurança ele ficou desligado. Marque acima para tentar de novo.")))
         end
-        imgui.text(tx(game.active and ("Lendo o Guile do P" .. (game.idx + 1)) or "Parado: abra o treino, os trials ou um replay com o Guile"))
-        local ch, v = imgui.combo("Lado", cfg.side, { tx("Automático"), "P1", "P2" })
+        imgui.text(tx(game.active and (tr("Reading Guile on P", "Lendo o Guile do P") .. (game.idx + 1)) or tr("Idle: open Training, Trials or a Replay with Guile", "Parado: abra o treino, os trials ou um replay com o Guile")))
+        local ch, v = imgui.combo(tr("Side", "Lado"), cfg.side, { tx(tr("Automatic", "Automático")), "P1", "P2" })
         if ch then cfg.side = v; changed_cfg() end
-        section("Som", sec_sound)
-        section("Tela", sec_screen)
-        section("Histórico", sec_history)
-        if #diag.errors > 0 then section("Erros", sec_errors) end
-        imgui.text(tx("F8 abre e fecha esta janela."))
+        section(tr("Sound", "Som"), sec_sound)
+        section(tr("Screen", "Tela"), sec_screen)
+        section(tr("History", "Histórico"), sec_history)
+        if #diag.errors > 0 then section(tr("Errors", "Erros"), sec_errors) end
+        imgui.text(tx(tr("F8 opens and closes this window.", "F8 abre e fecha esta janela.")))
     end)
     imgui.end_window()
-    if not ok then note_error("janela", err) end
+    if not ok then note_error("window", err) end
     if open == false then cfg.window, win.pinned = false, false; changed_cfg() end
 end
 
@@ -1444,7 +1437,7 @@ local function hotkey()
     win.f8 = down
 end
 
-local STEPS = { { "tick", tick }, { "som", pump_sound }, { "hud", draw_hud }, { "tecla", hotkey }, { "janela", draw_window }, { "rotina", housekeeping } }
+local STEPS = { { "tick", tick }, { "sound", pump_sound }, { "hud", draw_hud }, { "hotkey", hotkey }, { "window", draw_window }, { "housekeeping", housekeeping } }
 re.on_frame(function()
     for _, s in ipairs(STEPS) do
         local ok, err = pcall(s[2])
@@ -1452,7 +1445,7 @@ re.on_frame(function()
     end
 end)
 
--- No menu do REFramework fica so o atalho para abrir a janela
+-- The REFramework menu only gets a shortcut that opens the window
 re.on_draw_ui(function()
     local ch, v = imgui.checkbox("Guile Charge Coach (F8)", cfg.window)
     if ch then cfg.window = v; if not v then win.pinned = false end; changed_cfg() end
@@ -1460,13 +1453,13 @@ end)
 
 if re.on_script_reset then
     re.on_script_reset(function()
-        trace.iniciando, trace.som_em_teste = false, false
-        flush_log(true); flush_diag(); save_cfg(); write_trace("scripts recarregados")
+        trace.starting, trace.testing_sound = false, false
+        flush_log(true); flush_diag(); save_cfg(); write_trace("scripts reloaded")
     end)
 end
 
 pcall(function()
-    diag.reframework = { commit = reframework.get_commit_hash(), data = reframework.get_build_date(), contagem = reframework.get_commit_count() }
+    diag.reframework = { commit = reframework.get_commit_hash(), date = reframework.get_build_date(), count = reframework.get_commit_count() }
 end)
-diag.fonte = { api_nova = has_size_api, tamanho = font_px }
+diag.font = { new_api = has_size_api, size = font_px }
 diag_dirty = true
