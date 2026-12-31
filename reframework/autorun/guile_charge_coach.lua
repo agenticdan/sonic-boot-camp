@@ -14,7 +14,7 @@
 -- warranty. See the LICENSE file or <https://www.gnu.org/licenses/>.
 -- =============================================================================
 
-local VERSION     = "1.9.0"
+local VERSION     = "1.10.0"
 local DEFAULT_LANG = 1      -- 1 = English, 2 = Portuguese (each download changes only this line)
 
 local CONFIG_FILE = "guile_coach_config.json"
@@ -39,6 +39,7 @@ local DEFAULTS = {
     show_cards   = true,
     show_success = true,
     show_score   = true,   -- hits and misses of the last attempts
+    max_errors   = 2,      -- most mistakes on screen at the same time
     keep_cards   = true,   -- explanations stay until the training reset
     card_seconds = 9,      -- only used when keep_cards is off
     x            = 0.5,
@@ -1386,7 +1387,7 @@ local function draw_score(x, y)
     put(F.label, good .. "/" .. #score, right, cy, C.soft, true)
 end
 
-local LINE = 24
+local LINE, BETWEEN = 24, 10
 local function prepare(e)                       -- the hint is broken into lines only once
     local v = e.view
     if v.unit ~= U or v.plain ~= cfg.no_accents then
@@ -1395,14 +1396,14 @@ local function prepare(e)                       -- the hint is broken into lines
     end
     return (8 + 32 + #v.lines * LINE + ((v.keys or v.combo) and 32 or 0)) * U
 end
-local function draw_message(e, x, y)
+local function draw_message(e, x, y, older)
     local v, u = e.view, U
     local left, right = x + PAD * u, x + (WIDTH - PAD) * u
     local cy = y + (8 + 16) * u
-    put(F.head, tx(v.head), left, cy, v.good and C.good or C.text)
+    put(F.head, tx(v.head), left, cy, v.good and C.good or older and C.soft or C.text)
     if v.amount then put(F.head, v.amount, right, cy, e.good and C.soft or C.bad, true) end
     cy = cy + (16 + LINE / 2) * u
-    for _, l in ipairs(v.lines) do put(F.body, l, left, cy, C.hint); cy = cy + LINE * u end
+    for _, l in ipairs(v.lines) do put(F.body, l, left, cy, older and C.soft or C.hint); cy = cy + LINE * u end
     if not (v.keys or v.combo) then return end
 
     -- the moves and the command in one line; only the wrong part has color
@@ -1425,16 +1426,20 @@ local function draw_message(e, x, y)
     end
 end
 
--- What to explain: the newest mistake, or the newest success when there is no mistake.
--- It stays until the training reset, so a success never hides a mistake.
-local function current_message()
-    local success
+-- What to explain: the newest mistakes, up to the limit in the options, or the newest
+-- success when there is no mistake. They stay until the training reset, so a success
+-- never hides a mistake.
+local function current_messages()
+    local mistakes, success = {}, nil
     for _, e in ipairs(events) do
         if e.clock <= cards_after or (not cfg.keep_cards and os.clock() - e.clock > cfg.card_seconds) then break end
-        if e.good == false then return e end
+        if e.good == false then
+            mistakes[#mistakes + 1] = e
+            if #mistakes >= cfg.max_errors then break end
+        end
         success = success or (e.good and cfg.show_success and e) or nil
     end
-    return success
+    return #mistakes > 0 and mistakes or { success }
 end
 local function draw_hud()
     if not game.active or game.paused then return end
@@ -1454,15 +1459,26 @@ local function draw_hud()
         end
     end
     if cfg.show_score then rows[#rows + 1] = draw_score end
-    local message = cfg.show_cards and current_message() or nil
-    if #rows == 0 and not message then return end
+    local messages = cfg.show_cards and current_messages() or {}
+    if #rows == 0 and #messages == 0 then return end
 
     local x, y = math.floor(cfg.x * ds.x - WIDTH * U / 2), math.floor(cfg.y * ds.y)
-    local extra = message and prepare(message) or 0
+    local heights, extra = {}, 0
+    for n, e in ipairs(messages) do
+        heights[n] = prepare(e)
+        extra = extra + heights[n] + (n > 1 and BETWEEN * U or 0)
+    end
     box(x, y, WIDTH * U, (20 + #rows * ROW) * U + extra, C.panel, 10 * U)
     y = y + 10 * U
     for _, row in ipairs(rows) do row(x, y); y = y + ROW * U end
-    if message then draw_message(message, x, y) end
+    for n, e in ipairs(messages) do                -- newest first; a thin line separates the older ones
+        if n > 1 then
+            box(x + PAD * U, y + BETWEEN * U / 2 + 2 * U, (WIDTH - PAD * 2) * U, math.max(1, U), C.track)
+            y = y + BETWEEN * U
+        end
+        draw_message(e, x, y, n > 1)
+        y = y + heights[n]
+    end
 end
 
 -- ---------------------------------------------------------------------------
@@ -1550,6 +1566,7 @@ local function sec_screen()
     check(tr("Charge bars", "Barras de charge"), "show_bars")
     check(tr("Super bar", "Barra dos supers"), "show_super")
     check(tr("Explanations", "Explicações"), "show_cards")
+    slide(tr("Mistakes at once (most)", "Erros ao mesmo tempo (máximo)"), "max_errors", 1, 4, true)
     check(tr("Show successes too", "Mostrar também os acertos"), "show_success")
     check(tr("Last 10 attempts", "Últimas 10 tentativas"), "show_score")
     imgui.same_line()

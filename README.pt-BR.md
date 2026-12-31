@@ -23,7 +23,7 @@ Mostra seu charge na tela, toca um som quando ele fica pronto e explica **por qu
 - **Modo de treino "Só Boom perfeito em combo":** esconde o resto e só conta Sonic Boom perfeito feito em combo.
 - **Português e inglês**, com troca na janela de opções.
 
-As explicações ficam na tela até você reiniciar a posição do treino ou errar de novo.
+As explicações ficam na tela até você reiniciar a posição do treino. Quando um erro puxa outro, você vê os dois, com o mais novo em cima. Você escolhe o limite, de 1 a 4.
 
 ## Requisitos
 
@@ -55,7 +55,7 @@ Aperte **F8** para abrir ou fechar a janela de opções. Você pode mudar:
 | --- | --- |
 | Topo | Idioma, ligar e desligar o mod, lado do jogador, o que treinar |
 | Som | Ligar e desligar, uma chave por golpe, só durante combo, avisar antes, escolher o som, ouvir todos os sons |
-| Tela | Barras de charge, barra dos supers, explicações, acertos, últimas 10 tentativas, posição, tamanho |
+| Tela | Barras de charge, barra dos supers, explicações, quantos erros ao mesmo tempo, acertos, últimas 10 tentativas, posição, tamanho |
 
 Números seguidos de **f** são frames. O Street Fighter 6 roda a 60 frames por segundo.
 

@@ -23,7 +23,7 @@ It shows your charge on screen, plays a sound when it is ready, and tells you **
 - **Practice mode "Only perfect Booms in combos":** hides everything else and only counts perfect Sonic Booms done in combos.
 - **English and Portuguese**, which you can switch in the options window.
 
-Explanations stay on screen until you reset the training position or make another mistake.
+Explanations stay on screen until you reset the training position. When one mistake leads to another, you see both, with the newest on top. You choose the limit, from 1 to 4.
 
 ## Requirements
 
@@ -55,7 +55,7 @@ Press **F8** to open or close the options window. You can change:
 | --- | --- |
 | Top | Language, mod on/off, player side, what to practice |
 | Sound | On/off, one switch per move, only during a combo, warn earlier, choose the sound, browse all sounds |
-| Screen | Charge bars, Super bar, explanations, successes, last 10 attempts, position, size |
+| Screen | Charge bars, Super bar, explanations, how many mistakes at once, successes, last 10 attempts, position, size |
 
 Numbers followed by **f** are frames. Street Fighter 6 runs at 60 frames per second.
 

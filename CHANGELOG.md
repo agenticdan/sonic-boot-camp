@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.10.0 - 2026-12-30
+
+- New option: how many mistakes are shown at the same time, from 1 to 4. The default is 2.
+- The newest mistake is on top. The older ones are in gray below it.
+
 ## 1.9.0 - 2026-12-30
 
 - New look: one small dark panel, easier to read while you play. Green means it worked, red means a mistake.
