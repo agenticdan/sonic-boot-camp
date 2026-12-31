@@ -6,26 +6,31 @@ A training tool for Guile players in **Street Fighter 6**, made as a [REFramewor
 
 It shows your charge on screen, plays a sound when it is ready, and tells you **why** a Sonic Boom, Flash Kick, Super or combo failed.
 
-![Preview of the charge bars and the explanations, drawn outside the game](docs/hud-en.png)
+![Preview of the panel: a mistake with its explanation, and the perfect Boom mode](docs/hud-en.png)
 
-*Preview drawn outside the game with the mod's own drawing code.*
+*Preview drawn outside the game with the mod's own drawing code. Left: a dropped combo. Right: the mode for perfect Booms.*
 
 ## What it does
 
+- **One small panel** that you can read at a glance. Green means it worked, red means a mistake.
 - **Charge bars** for Sonic Boom and Flash Kick, read straight from the game (45 frames). After you let go, the bar shows how many frames you still have to press the button.
 - **Sound when the charge is ready**, using the game's own effects. You can choose the sound, use a different one for each move, or hear it a few frames early.
-- **Explains specials and Supers that did not come out:** charge too short and by how many frames, charge lost midway, button pressed before the direction, down still held, too slow, not enough meter, a Sonic Boom already on screen, or a move that could not be canceled.
-- **Explains dropped combos:** how many frames late you were, whether you pressed too early, or whether you were too far away.
-- **Shows perfect Sonic Booms and Flash Kicks.**
-- Explanations stay on screen until you reset the training position.
+- **Explains your mistakes:** what went wrong, by how many frames and what to do. The command is shown with the wrong part in red.
+  - Specials and Supers: charge too short, charge lost midway, button before the direction, button too late, down still held, motion too slow, not enough meter, a Sonic Boom already on screen, or a move that could not cancel.
+  - Dropped combos: link too late, pressed too early, or too far away.
+- **Perfect or not:** says if the Sonic Boom or Flash Kick was the perfect one and, if not, by how many frames.
+- **Last 10 attempts** in green and red dots. The count stays when you reset the training position.
+- **Practice mode "Only perfect Booms in combos":** hides everything else and only counts perfect Sonic Booms done in combos.
 - **English and Portuguese**, which you can switch in the options window.
+
+Explanations stay on screen until you reset the training position or make another mistake.
 
 ## Requirements
 
 - Street Fighter 6 on PC (Steam)
-- [REFramework](https://github.com/praydog/REFramework-nightly/releases) for Street Fighter 6
+- REFramework for Street Fighter 6, from [Nexus Mods](https://www.nexusmods.com/streetfighter6/mods/73) or [GitHub](https://github.com/praydog/REFramework-nightly/releases)
 
-Developed on REFramework commit `aa076e2` (June 6, 2025).
+Tested in the game with the REFramework build of June 6, 2025 (commit `aa076e2`). The one on Nexus Mods is from the same day. Newer builds should work, but were not tested.
 
 ## Install
 
@@ -48,10 +53,9 @@ Press **F8** to open or close the options window. You can change:
 
 | Section | Options |
 | --- | --- |
-| Top | Language, mod on/off, player side |
+| Top | Language, mod on/off, player side, what to practice |
 | Sound | On/off, one switch per move, only during a combo, warn earlier, choose the sound, browse all sounds |
-| Screen | Charge bars, Super bar, explanations, successes, position, size |
-| History | The latest explanations |
+| Screen | Charge bars, Super bar, explanations, successes, last 10 attempts, position, size |
 
 Numbers followed by **f** are frames. Street Fighter 6 runs at 60 frames per second.
 

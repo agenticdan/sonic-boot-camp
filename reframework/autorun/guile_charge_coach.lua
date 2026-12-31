@@ -14,7 +14,7 @@
 -- warranty. See the LICENSE file or <https://www.gnu.org/licenses/>.
 -- =============================================================================
 
-local VERSION     = "1.8.0"
+local VERSION     = "1.9.0"
 local DEFAULT_LANG = 1      -- 1 = English, 2 = Portuguese (each download changes only this line)
 
 local CONFIG_FILE = "guile_coach_config.json"
@@ -31,15 +31,16 @@ local DEFAULTS = {
     config_version = 5,
     lang         = DEFAULT_LANG,
     enabled      = true,
+    focus        = 1,      -- 1 = everything, 2 = only perfect Sonic Booms in combos
     window       = true,   -- options window
     side         = 1,      -- 1 = automatic, 2 = P1, 3 = P2
     show_bars    = true,
     show_super   = false,
     show_cards   = true,
     show_success = true,
+    show_score   = true,   -- hits and misses of the last attempts
     keep_cards   = true,   -- explanations stay until the training reset
     card_seconds = 9,      -- only used when keep_cards is off
-    max_cards    = 2,
     x            = 0.5,
     y            = 0.19,
     scale        = 1.0,
@@ -139,6 +140,7 @@ local function new_charge(back)
     return { back = back, cur = 0, ok = 45, max = back and 10 or 12, seg = 0, zero = 0, full = nil, rel = nil, spent = 0, rels = {} }
 end
 local events = {}       -- explanations (newest first)
+local score = {}        -- last attempts, newest last: true = it worked
 local log_dirty         -- time of the last explanation not saved yet
 local on_ready          -- called when a charge becomes ready
 local read_main, count_shots   -- reads done only when needed
@@ -157,6 +159,17 @@ reset_core()
 local function H(i) return core.hist[i % HIST] end
 local function valid(i) local h = H(i); return h and h.i == i and h or nil end
 
+-- Decides if an attempt counts in the current mode, and if it was good
+local function count(ev)
+    if ev.good ~= nil or (cfg.focus == 2 and not ev.boom_combo) then return end
+    ev.good = ev.type == "ok" and (cfg.focus ~= 2 or ev.kind == "perfect")
+    if ev.again and #score > 0 then score[#score] = ev.good      -- the same special, now with its result
+    else
+        score[#score + 1] = ev.good
+        if #score > 10 then table.remove(score, 1) end
+    end
+end
+
 local function push_event(ev)
     ev.i, ev.clock = core.i, os.clock()
     -- keep the last frames for later analysis
@@ -171,10 +184,45 @@ local function push_event(ev)
     table.insert(events, 1, ev)
     while #events > 40 do table.remove(events) end
     log_dirty = os.clock()
+    count(ev)
     return ev
 end
 
 local function fr(n) return tostring(n) .. "f" end
+
+-- SHORT VERSION of each explanation, drawn on screen. The full text goes to the log file.
+--   head: what went wrong   amount: by how much   hint: what to do about it
+--   combo: moves that came before   keys: the command. The wrong part is marked with bad.
+local SHORT = { ["Drive Rush (cancel)"] = "DRC", ["Drive Rush"] = "DR", ["Drive Impact"] = "DI", ["Sonic Boom"] = "Boom",
+    ["Sonic Boom OD"] = "Boom OD", ["Flash Kick"] = "FK", ["Sonic Blade"] = "Blade", ["Sonic Cross"] = "Cross" }
+local function short(name) return SHORT[name] or name end
+
+-- first, last: positions of the wrong part. dir: direction that was really held there.
+local function command(p, first, last, dir)
+    local keys = p.kind == "SB" and { "4", "6", "P" } or p.kind == "FK" and { "2", "8", "K" }
+        or { "4", "6", "4", "6", p.what == "SA1" and "P" or "K" }
+    local out = {}
+    for n, k in ipairs(keys) do
+        local bad = first ~= nil and n >= first and n <= (last or first)
+        out[n] = { key = bad and dir or k, bad = bad }
+    end
+    return out
+end
+local function combo_of(list, before)
+    local t = {}
+    for _, m in ipairs(list) do if m.start < before then t[#t + 1] = { text = short(m.name) } end end
+    return t
+end
+local function with_bad(list, name)
+    list[#list + 1] = { text = name, bad = true }
+    return list
+end
+local function button_name(edge)
+    for _, b in ipairs({ { 16, "LP" }, { 32, "MP" }, { 64, "HP" }, { 128, "LK" }, { 256, "MK" }, { 512, "HK" } }) do
+        if edge & b[1] ~= 0 then return b[2] end
+    end
+    return "?"
+end
 
 -- Updates one charge counter and remembers how it was released
 local function track_charge(c, cur, ok, max, consumed)
@@ -217,6 +265,7 @@ end
 -- Explains why the charge was short
 local function explain_short(c, rel, what, dir)
     local miss = c.ok - rel.val
+    local hint = string.format(tr("Hold %s longer.", "Segure %s por mais tempo."), dir)
     local out = { string.format(tr("Charge: %d of %df. You were %s short.", "Charge: %d de %df. Faltaram %s."), rel.val, c.ok, fr(miss)) }
     local b = rel.before
     local sp = last_action(is_special, rel.seg)
@@ -224,29 +273,47 @@ local function explain_short(c, rel, what, dir)
         and not (sp and sp.start >= b.i) then
         out[2] = string.format(tr("The charge was lost midway: you let go of %s for %s when you already had %s.", "O charge zerou no meio: você soltou %s por %s quando já tinha %s."),
             dir, fr(math.max(1, rel.seg - b.i)), fr(b.val))
+        hint = string.format(tr("You let go of %s midway.", "Você soltou %s no meio."), dir)
     elseif sp and rel.seg - sp.start <= 70 then
         local idle = math.max(0, rel.seg - sp.start - 1)
         if idle >= miss then
             out[2] = string.format(tr("After %s you took %s to hold %s again. Start %s earlier.", "Depois do %s você levou %s para voltar a segurar %s. Volte %s antes."),
                 move_name(sp.id), fr(idle), dir, fr(miss))
+            hint = string.format(tr("Start holding %s sooner.", "Volte a segurar %s mais cedo."), dir)
         elseif idle > 0 then
             out[2] = string.format(tr("After %s you took %s to hold %s again. Even with no delay you would be %s short: delay the %s or add one more hit first.", "Depois do %s você levou %s para voltar a segurar %s. Mesmo voltando na hora faltariam %s: atrase o %s ou use mais um golpe antes."),
                 move_name(sp.id), fr(idle), dir, fr(miss - idle), what)
+            hint = string.format(tr("Hold %s sooner and delay the %s.", "Segure %s mais cedo e atrase o %s."), dir, short(what))
         else
             out[2] = string.format(tr("You started holding again on time, but there was not enough time: delay the %s by %s or add one more hit first.", "Você voltou a segurar na hora certa. Falta tempo: atrase o %s %s ou use mais um golpe antes."), what, fr(miss))
+            hint = string.format(tr("Delay the %s or add one more hit.", "Atrase o %s ou use mais um golpe."), short(what))
         end
     else
         out[2] = string.format(tr("Hold %s for %s more before letting go.", "Segure %s por mais %s antes de soltar."), dir, fr(miss))
     end
-    return out, miss
+    return out, hint
 end
 
-local function fail_event(p, kind, lines)
+-- The opponent was being hit between the button and the result
+local function in_combo(p)
+    for q = p.i, core.i do
+        local h = valid(q)
+        if h and h.cc > 0 then return true end
+    end
+    return false
+end
+
+local function fail_event(p, kind, lines, view)
     local got = p.got and move_name(p.got) or nil
     if got then lines[#lines + 1] = tr("Came out instead: ", "No lugar saiu: ") .. got .. "." end
-    local ev = push_event({ type = "fail", kind = kind, what = p.what, title = string.upper(p.what) .. tr(" DID NOT COME OUT", " NÃO SAIU"), lines = lines, color = "bad" })
+    local ev = push_event({ type = "fail", kind = kind, what = p.what, boom_combo = p.kind == "SB" and in_combo(p), title = string.upper(p.what) .. tr(" DID NOT COME OUT", " NÃO SAIU"), lines = lines, view = view })
     core.last_fail = { i = p.i, ev = ev, what = p.what }
     core.last_rel[p.kind] = p.rel and p.rel.i or nil
+end
+
+local function charge_event(p, dir)
+    local lines, hint = explain_short(p.c, p.rel, p.what, dir)
+    return fail_event(p, "charge", lines, { head = tr("Not enough charge", "Faltou charge"), amount = fr(p.c.ok - p.rel.val), hint = hint, keys = command(p, 1) })
 end
 
 local function resolve_fail(p)
@@ -254,16 +321,19 @@ local function resolve_fail(p)
     if p.kind == "SA" then
         local need = p.need
         if p.super < need then
-            return fail_event(p, "no_meter", { string.format(tr("Not enough meter: %s needs %d and you had %.1f.", "Faltou barra: o %s pede %d e você tinha %.1f."), p.what, need // 10000, p.super // 1000 / 10) })
+            return fail_event(p, "no_meter", { string.format(tr("Not enough meter: %s needs %d and you had %.1f.", "Faltou barra: o %s pede %d e você tinha %.1f."), p.what, need // 10000, p.super // 1000 / 10) },
+                { head = tr("Not enough meter", "Faltou barra"), keys = command(p), hint = string.format(need > 10000 and tr("%s costs %d bars.", "O %s custa %d barras.") or tr("%s costs %d bar.", "O %s custa %d barra."), p.what, need // 10000),
+                  amount = (string.format("%.1f", p.super // 1000 / 10):gsub("%.", tr(".", ","))) })
         elseif rel.val < c.ok then
-            local lines = explain_short(c, rel, p.what, tr("back", "trás"))
-            return fail_event(p, "charge", lines)
+            return charge_event(p, tr("back", "trás"))
         elseif p.since > c.max then
             return fail_event(p, "slow", {
                 string.format(tr("Motion too slow: %s between letting go of the charge and pressing.", "Movimento lento: %s entre soltar o charge e apertar."), fr(p.since)),
-                string.format(tr("The window is about %s. Do forward, back, forward faster.", "A janela é de cerca de %s. Faça frente, trás, frente mais rápido."), fr(c.max)) })
+                string.format(tr("The window is about %s. Do forward, back, forward faster.", "A janela é de cerca de %s. Faça frente, trás, frente mais rápido."), fr(c.max)) }, { head = tr("Motion too slow", "Comando lento"), amount = fr(p.since - c.max), keys = command(p, 2, 4),
+                hint = tr("Do forward, back, forward faster.", "Faça frente, trás, frente mais rápido.") })
         end
-        return fail_event(p, "busy", { tr("Charge and timing were right.", "Charge e tempo estavam certos."), tr("The previous move could not be canceled at that moment.", "O golpe anterior não podia ser cancelado nesse momento.") })
+        return fail_event(p, "busy", { tr("Charge and timing were right.", "Charge e tempo estavam certos."), tr("The previous move could not be canceled at that moment.", "O golpe anterior não podia ser cancelado nesse momento.") }, { head = tr("Did not cancel", "Não cancelou"), keys = command(p, 5),
+            hint = tr("The previous move could not cancel then.", "O golpe anterior não podia cancelar.") })
     end
 
     local boom = p.kind == "SB"
@@ -273,45 +343,51 @@ local function resolve_fail(p)
     if p.early then
         return fail_event(p, "button_early", {
             string.format(tr("You pressed %s %s before going %s.", "Você apertou o %s %s antes de ir para %s."), btn, fr(p.early), go),
-            string.format(tr("First %s, then %s (or both together).", "Primeiro %s, depois o %s (ou os dois juntos)."), go, btn) })
+            string.format(tr("First %s, then %s (or both together).", "Primeiro %s, depois o %s (ou os dois juntos)."), go, btn) }, { head = boom and tr("Punched early", "Soco adiantado") or tr("Kicked early", "Chute adiantado"), amount = fr(p.early), keys = command(p, 3),
+                hint = string.format(tr("First %s, then %s.", "Primeiro %s, depois o %s."), go, btn) })
     end
     if rel.val < c.ok then
-        local lines = explain_short(c, rel, p.what, dir)
-        return fail_event(p, "charge", lines)
+        return charge_event(p, dir)
     end
     if boom and p.d == "3" and p.since <= c.max then
         return fail_event(p, "diagonal", {
             string.format(tr("The charge was full and the punch was in time (%s of %df).", "O charge estava cheio e o soco entrou a tempo (%s de %df)."), fr(p.since), c.max),
-            tr("But down was still held (3). Let go of down and go to pure forward (6) before the punch.", "Mas baixo ainda estava segurado (3). Solte baixo e vá para frente pura (6) antes do soco.") })
+            tr("But down was still held (3). Let go of down and go to pure forward (6) before the punch.", "Mas baixo ainda estava segurado (3). Solte baixo e vá para frente pura (6) antes do soco.") }, { head = tr("Down still held", "Baixo ainda segurado"), keys = command(p, 2, 2, "3"),
+                hint = tr("Let go of down before the punch.", "Solte baixo antes do soco.") })
     end
     if p.since > c.max then
         return fail_event(p, "window", {
             string.format(tr("The charge was full, but %s passed between letting go and pressing.", "O charge estava cheio, mas passaram %s entre soltar e apertar."), fr(p.since)),
-            string.format(tr("The window is %s. Press %s together with %s.", "A janela é de %s. Aperte o %s junto com %s."), fr(c.max), btn, go) })
+            string.format(tr("The window is %s. Press %s together with %s.", "A janela é de %s. Aperte o %s junto com %s."), fr(c.max), btn, go) }, { head = boom and tr("Punched late", "Soco atrasado") or tr("Kicked late", "Chute atrasado"), amount = fr(p.since - c.max), keys = command(p, 3),
+                hint = string.format(tr("Press %s together with %s.", "Aperte o %s junto com %s."), btn, go) })
     end
     if boom and (p.shots or 0) > 0 then
-        return fail_event(p, "projectile", { tr("The command was right, but you already had a projectile on screen.", "Comando certo, mas já havia um projétil seu na tela."), tr("The limit is one Sonic Boom at a time.", "O limite é um Sonic Boom por vez.") })
+        return fail_event(p, "projectile", { tr("The command was right, but you already had a projectile on screen.", "Comando certo, mas já havia um projétil seu na tela."), tr("The limit is one Sonic Boom at a time.", "O limite é um Sonic Boom por vez.") }, { head = tr("Boom already on screen", "Já tem Boom na tela"), keys = command(p),
+                hint = tr("Wait for it to disappear.", "Espere ele sumir.") })
     end
     local pa = p.during
     if pa and is_normal(pa) then
         if p.contact and p.contact >= 0 then
             return fail_event(p, "cancel", {
                 tr("Charge and command were right.", "Charge e comando estavam certos."),
-                string.format(tr("%s did not cancel: the %s came %s after contact. Press closer to the hit.", "O %s não cancelou: o %s entrou %s depois do contato. Aperte mais perto do impacto."), move_name(pa), btn, fr(p.contact)) })
+                string.format(tr("%s did not cancel: the %s came %s after contact. Press closer to the hit.", "O %s não cancelou: o %s entrou %s depois do contato. Aperte mais perto do impacto."), move_name(pa), btn, fr(p.contact)) }, { head = tr("Canceled late", "Cancel atrasado"), keys = command(p, 3), combo = { { text = short(move_name(pa)) } },
+                    hint = string.format(tr("Press closer to the hit of %s.", "Aperte mais perto do impacto do %s."), move_name(pa)) })
         end
         return fail_event(p, "whiff", {
             tr("Charge and command were right.", "Charge e comando estavam certos."),
-            string.format(tr("%s did not touch the opponent, and it cannot cancel without contact.", "O %s não encostou, e sem contato ele não cancela."), move_name(pa)) })
+            string.format(tr("%s did not touch the opponent, and it cannot cancel without contact.", "O %s não encostou, e sem contato ele não cancela."), move_name(pa)) }, { head = tr("No contact", "Não encostou"), keys = command(p), combo = with_bad({}, short(move_name(pa))),
+                hint = string.format(tr("%s only cancels if it touches.", "O %s só cancela se encostar."), move_name(pa)) })
     end
     return fail_event(p, "busy", {
         tr("Charge and command were right.", "Charge e comando estavam certos."),
         pa and is_attack(pa) and string.format(tr("Guile was still busy with %s when you pressed.", "O Guile ainda estava preso no %s quando você apertou."), move_name(pa))
-            or tr("Guile could not act yet when you pressed.", "O Guile ainda não podia agir quando você apertou.") })
+            or tr("Guile could not act yet when you pressed.", "O Guile ainda não podia agir quando você apertou.") }, { head = tr("Pressed early", "Apertou cedo"), keys = command(p, 3),
+            hint = pa and is_attack(pa) and string.format(tr("Guile was still in %s.", "O Guile ainda estava no %s."), move_name(pa))
+                or tr("Guile could not act yet.", "O Guile ainda não podia agir.") })
 end
 
 local function resolve_ok(p, act)
     core.last_fail = nil
-    if not cfg.show_success then return end
     local boom, od = p.kind == "SB", act == 906 or act == 898 or act == 986 or act == 995
     local lines, perfect = {}, nil
     if p.kind ~= "SA" and not od then
@@ -324,8 +400,21 @@ local function resolve_ok(p, act)
     if perfect == false and p.gap then
         lines[#lines + 1] = string.format(tr("Not the perfect one: %s between %s and the %s. Try 2f or less.", "Não foi o perfeito: %s entre %s e o %s. Tente até 2f."), fr(p.gap), boom and tr("forward", "frente") or tr("up", "cima"), boom and tr("punch", "soco") or tr("kick", "chute"))
     end
-    push_event({ type = "ok", kind = perfect and "perfect" or "normal", what = p.what,
-        title = p.what .. (perfect and tr(" PERFECT", " PERFEITO") or tr(" came out", " saiu")), lines = lines, color = perfect and "good" or "info", brief = true })
+    local view = { head = p.what .. (perfect and tr(" perfect", " perfeito") or tr(" came out", " saiu")), good = perfect == true, hint = lines[1] }
+    if perfect == false and p.gap then
+        view.amount = fr(p.gap)
+        local go, btn = boom and tr("forward", "frente") or tr("up", "cima"), boom and tr("punch", "soco") or tr("kick", "chute")
+        view.hint = p.gap > 2 and string.format(tr("For the perfect one, press within 2f of %s.", "Para o perfeito, aperte até 2f depois de %s."), go)
+            or string.format(tr("Press %s together with %s.", "Aperte o %s junto com %s."), btn, go)
+    end
+    local boom_combo = boom and not od and in_combo(p)
+    if boom_combo and cfg.focus == 2 and not perfect then      -- in this mode it is a mistake
+        view.head = tr("Not perfect", "Não foi perfeito")
+        if p.gap and p.gap > 2 then view.hint = string.format(tr("Punch came %s after forward. Try 2f.", "O soco veio %s depois. Tente até 2f."), fr(p.gap)) end
+        view.combo = with_bad(combo_of(core.combo and core.combo.seq or {}, p.i), "Boom")
+    end
+    push_event({ type = "ok", kind = perfect and "perfect" or "normal", what = p.what, gauge = p.c, view = view, boom_combo = boom_combo,
+        title = p.what .. (perfect and tr(" PERFECT", " PERFEITO") or tr(" came out", " saiu")), lines = lines })
 end
 
 -- same-strength punch+kick = throw, parry/Drive Rush or Drive Impact
@@ -482,7 +571,14 @@ local function step_drop(f)
         lf.ev.merged = true
         lf.ev.title = tr("COMBO DROPPED: ", "COMBO CAIU: ") .. seq_text(d.seq, lf.i) .. " > (" .. lf.what .. ")"
         table.insert(lf.ev.lines, 1, string.format(tr("The %s did not come out.", "O %s não saiu."), lf.what))
-        lf.ev.wrap, lf.ev.clock = nil, os.clock()
+        local v, before = lf.ev.view, combo_of(d.seq, lf.i)
+        if v.combo and v.combo[1].bad and #before > 0 then before[#before].bad = true end
+        v.combo = #before > 0 and before or v.combo
+        lf.ev.clock = os.clock()
+        if lf.what == "Sonic Boom" then
+            lf.ev.boom_combo = true
+            count(lf.ev)
+        end
         log_dirty = os.clock()
         core.drop = nil
         return
@@ -501,21 +597,28 @@ local function step_drop(f)
         if not cur or cur.start < d.last_hit or cur.start > d.r + 6 or late > 12 then return end
         local before
         for n = idx - 1, 1, -1 do if is_attack(core.acts[n].id) then before = core.acts[n]; break end end
+        local view = { head = tr("Link too late", "Link atrasado"), amount = fr(late), combo = with_bad(combo_of(d.seq, cur.start), short(move_name(cur.id))) }
         local lines = { string.format(tr("%s connected %s late.", "O %s encostou %s tarde."), move_name(cur.id), fr(late)) }
         if is_boom(cur.id) and not (before and is_normal(before.id) and cur.start - d.last_hit <= 30) then return end
         if before then
             local delay = math.max(0, cur.start - free_frame(before))
             if is_boom(cur.id) then
                 lines[2] = string.format(tr("It started %s after %s recovered. The Boom has to travel: get closer or cancel earlier.", "Ele começou %s depois que o %s liberou. O Boom viaja: chegue mais perto ou cancele antes."), fr(delay), move_name(before.id))
+                view.hint = tr("Get closer or cancel earlier.", "Chegue mais perto ou cancele antes.")
             elseif delay >= late then
                 lines[2] = string.format(tr("You waited %s after %s ended. Press %s earlier.", "Você esperou %s depois que o %s acabou. Aperte %s antes."), fr(delay), move_name(before.id), fr(late))
+                view.hint = string.format(tr("Press %s sooner.", "Aperte %s mais cedo."), move_name(cur.id))
             elseif delay > 0 then
                 lines[2] = string.format(tr("You waited %s, but even with perfect timing you would be %s short: this link needs a counter hit, Drive Rush or a faster move.", "Você esperou %s, mas mesmo no tempo perfeito faltariam %s: esse link pede counter hit, Drive Rush ou um golpe mais rápido."), fr(delay), fr(late - delay))
+                view.head, view.amount = tr("Move too slow", "Golpe lento demais"), fr(late - delay)
             else
                 lines[2] = tr("Your timing was right. This link needs a counter hit, Drive Rush or a faster move.", "Você apertou no tempo certo. Esse link pede counter hit, Drive Rush ou um golpe mais rápido.")
+                view.head = tr("Move too slow", "Golpe lento demais")
             end
+            view.hint = view.hint or tr("Use a faster move or Drive Rush.", "Use um golpe mais rápido ou Drive Rush.")
         end
-        push_event({ type = "drop", kind = "late", title = tr("COMBO DROPPED: ", "COMBO CAIU: ") .. seq_text(d.seq, cur.start) .. " > " .. move_name(cur.id), lines = lines, color = "bad" })
+        push_event({ type = "drop", kind = "late", title = tr("COMBO DROPPED: ", "COMBO CAIU: ") .. seq_text(d.seq, cur.start) .. " > " .. move_name(cur.id), lines = lines, view = view,
+            boom_combo = is_boom(cur.id), again = is_boom(cur.id) })
         return
     end
 
@@ -530,7 +633,8 @@ local function step_drop(f)
     end
     if cur then
         if cur.main and cur.main > 0 and cur.start + cur.main <= d.r - 1 then
-            push_event({ type = "drop", kind = "range", title = tr("COMBO DROPPED: ", "COMBO CAIU: ") .. seq_text(d.seq, cur.start) .. " > " .. move_name(cur.id), color = "bad",
+            push_event({ type = "drop", kind = "range", view = { head = tr("Too far", "Longe demais"), hint = tr("Get closer or use a longer move.", "Chegue mais perto ou use golpe mais longo."),
+                    combo = with_bad(combo_of(d.seq, cur.start), short(move_name(cur.id))) }, title = tr("COMBO DROPPED: ", "COMBO CAIU: ") .. seq_text(d.seq, cur.start) .. " > " .. move_name(cur.id),
                 lines = { string.format(tr("%s came out in time but did not reach.", "O %s saiu a tempo, mas não alcançou."), move_name(cur.id)), tr("You were too far away: get closer or use a longer move.", "Você estava longe: chegue mais perto ou troque por um golpe mais longo.") } })
         end
         return
@@ -547,7 +651,9 @@ local function step_drop(f)
                     if out and out.start >= q then return end      -- it came out, it just did not hit
                     if not r.consumed and r.val >= c.ok and since >= 1 and since <= c.max then
                         local what, btn = n == 1 and "Sonic Boom" or "Flash Kick", n == 1 and tr("punch", "soco") or tr("kick", "chute")
-                        push_event({ type = "drop", kind = "no_direction", title = tr("COMBO DROPPED: ", "COMBO CAIU: ") .. seq_text(d.seq, i) .. " > (" .. what .. ")", color = "bad",
+                        push_event({ type = "drop", kind = "no_direction", boom_combo = n == 1, view = { head = tr("Wrong direction", "Direção errada"), combo = combo_of(d.seq, i),
+                                keys = command({ kind = n == 1 and "SB" or "FK" }, 2, 2, h.d),
+                                hint = string.format(tr("Be on %s when you press %s.", "Esteja em %s na hora do %s."), n == 1 and tr("forward", "frente") or tr("up", "cima"), btn) }, title = tr("COMBO DROPPED: ", "COMBO CAIU: ") .. seq_text(d.seq, i) .. " > (" .. what .. ")",
                             lines = { string.format(tr("The %s did not come out. The charge was full and the %s was in time (%s of %df).", "O %s não saiu. O charge estava cheio e o %s entrou a tempo (%s de %df)."), what, btn, fr(since), c.max),
                                       string.format(tr("But the direction was %s. %s needs %s when you press the %s.", "Mas a direção era %s. O %s pede %s na hora do %s."), dir_name(h.d), what, dir_name(n == 1 and "6" or "8"), btn) } })
                         return
@@ -559,7 +665,8 @@ local function step_drop(f)
             local edge = h.btn & ~g.btn & (P_MASK | K_MASK)
             local left = h.mg - h.af
             if edge ~= 0 and is_attack(h.act) and h.hs == 0 and left > 4 and left < 25 then
-                push_event({ type = "drop", kind = "early", title = tr("COMBO DROPPED: ", "COMBO CAIU: ") .. seq_text(d.seq, i), color = "bad",
+                push_event({ type = "drop", kind = "early", view = { head = tr("Pressed early", "Apertou cedo"), amount = fr(math.floor(left - 4)),
+                        combo = with_bad(combo_of(d.seq, i), button_name(edge)), hint = string.format(tr("%s was not over yet.", "O %s ainda não tinha acabado."), move_name(h.act)) }, title = tr("COMBO DROPPED: ", "COMBO CAIU: ") .. seq_text(d.seq, i),
                     lines = { string.format(tr("You pressed too early: there were still %s until %s ended.", "Você apertou cedo: ainda faltavam %s para o %s acabar."), fr(math.floor(left)), move_name(h.act)),
                               string.format(tr("The game only remembers the button for 4f. Press %s later.", "O jogo só guarda o botão por 4f. Aperte %s depois."), fr(math.floor(left - 4))) } })
                 return
@@ -991,7 +1098,7 @@ end
 on_ready = function(boom, fk, in_combo)
     if not cfg.sound or (cfg.sound_combo and not in_combo) then return end
     if boom and cfg.sound_boom then game_sound("boom")
-    elseif fk and cfg.sound_fk then game_sound("flash") end
+    elseif fk and cfg.sound_fk and cfg.focus ~= 2 then game_sound("flash") end
 end
 
 -- ---------------------------------------------------------------------------
@@ -1147,10 +1254,11 @@ end
 -- ---------------------------------------------------------------------------
 -- DRAWING
 -- ---------------------------------------------------------------------------
-local C = {  -- 0xAABBGGRR
-    bg = 0xC0181410, line = 0xFF5A5048, text = 0xFFF2F2F2,
-    fill = 0xFFD89030, ready = 0xFF5AC840, window = 0xFF30A8FF, bad = 0xFF5858F0,
-    good = 0xFF6AE070, info = 0xFFE8C070, shadow = 0xE0000000,
+local function rgb(hex, a) return ((a or 255) << 24) | ((hex & 0xFF) << 16) | (hex & 0xFF00) | (hex >> 16) end
+-- Dark and neutral. Only two colors have a meaning: green = good, red = mistake.
+local C = {
+    panel = rgb(0x0F1115, 238), track = rgb(0x2C3037), fill = rgb(0xAEB5BF), hint = rgb(0xCDD2D9),
+    text = rgb(0xF4F5F7), soft = rgb(0x979EA9), good = rgb(0x4ADE80), bad = rgb(0xFF6257),
 }
 local ACCENTS = { ["á"]="a",["à"]="a",["ã"]="a",["â"]="a",["é"]="e",["ê"]="e",["í"]="i",["ó"]="o",["õ"]="o",["ô"]="o",["ú"]="u",["ç"]="c",
     ["Á"]="A",["À"]="A",["Ã"]="A",["Â"]="A",["É"]="E",["Ê"]="E",["Í"]="I",["Ó"]="O",["Õ"]="O",["Ô"]="O",["Ú"]="U",["Ç"]="C" }
@@ -1159,135 +1267,202 @@ local function tx(s)
     return (s:gsub("[\xC3][\x80-\xBF]", ACCENTS))
 end
 
--- FONT: on old REFramework builds every font size loaded without a glyph range
--- brings the whole Chinese, Japanese and Korean sets. Two or three sizes go over
--- the DirectX 12 texture limit (16384) and the game closes. So:
---   * a single font, Latin letters only
+-- FONTS: on old REFramework builds a font loaded without a glyph range brings the
+-- whole Chinese, Japanese and Korean sets. Two or three of those go over the
+-- DirectX 12 texture limit (16384) and the game closes. So:
+--   * only Latin letters
 --   * loaded here, when the script opens, never during the fight
--- New builds take the size directly and need no loading.
-local BASE_PX = 20
+-- New builds ignore the range and only add the letters that are used.
+local LATIN = { 0x0020, 0x007E, 0x00C0, 0x00FF, 0 }
+local F = { head = { base = 25 }, body = { base = 19 }, label = { base = 18 } }
 local has_size_api = imgui.push_font_size ~= nil
-local font_px, font_id = BASE_PX, nil
+local U = 1                         -- size of one design pixel (1 = 1080p)
+local widths = {}
+local function set_unit(h)
+    local u = math.max(0.6, math.min(3, h / 1080 * cfg.scale))
+    if u == U and F.head.px then return end
+    U, widths = u, {}
+    for _, f in pairs(F) do f.px = math.floor(f.base * u + 0.5) end
+end
 do
     local h = cfg.screen_h
     if h < 600 then
         local ok, ds = pcall(imgui.get_display_size)
         h = ok and ds and ds.y or 0
     end
-    if h < 600 then h = 1080 end
-    font_px = math.max(12, math.min(60, math.floor(BASE_PX * h / 1080 * cfg.scale + 0.5)))
-    if not has_size_api then
-        local ok, f = pcall(imgui.load_font, nil, font_px, { 0x0020, 0x00FF, 0 })
-        if ok then font_id = f else note_error("font", f) end
+    set_unit(h >= 600 and h or 1080)
+    for _, name in ipairs({ "head", "body", "label" }) do
+        local ok, id = pcall(imgui.load_font, nil, F[name].px, LATIN)
+        if ok then F[name].id = id else note_error("font", id) end
     end
 end
-local function with_font(fn)
-    local pushed = false
-    if has_size_api then pushed = pcall(imgui.push_font_size, font_px)
-    elseif font_id then pushed = pcall(imgui.push_font, font_id) end
-    local ok, err = pcall(fn)
-    if pushed then pcall(imgui.pop_font) end
+local function push(f)
+    if not f.id then return false end
+    if has_size_api then return (pcall(imgui.push_font, f.id, f.px)) end
+    return (pcall(imgui.push_font, f.id))
+end
+local function width(f, s)
+    local key = f.base .. s
+    if not widths[key] then
+        local on = push(f)
+        local ok, size = pcall(imgui.calc_text_size, s)
+        if on then imgui.pop_font() end
+        widths[key] = ok and size.x or 0
+    end
+    return widths[key]
+end
+-- cy: middle of the line. right: x is the right edge
+local function put(f, s, x, cy, color, right)
+    if right then x = x - width(f, s) end
+    local on = push(f)
+    local ok, err = pcall(draw.text, s, math.floor(x + 0.5), math.floor(cy - f.px / 2 + 0.5), color)
+    if on then imgui.pop_font() end
     if not ok then error(err, 0) end
 end
-local function text(s, x, y, color)
-    draw.text(s, x + 1, y + 1, C.shadow)
-    draw.text(s, x, y, color)
-end
-local function width(s) return imgui.calc_text_size(s).x end
-
-local function wrap(s, max)
+local function wrap(f, s, max)
     local out, line = {}, ""
     for w in s:gmatch("%S+") do
         local try = line == "" and w or (line .. " " .. w)
-        if line ~= "" and width(try) > max then out[#out + 1] = line; line = w else line = try end
+        if line ~= "" and width(f, try) > max then out[#out + 1] = line; line = w else line = try end
     end
     if line ~= "" then out[#out + 1] = line end
     return out
 end
 
-local function draw_bar(label, c, x, y, w, h, u)
-    draw.filled_rect(x, y, w, h, C.bg)
-    local left, status, color = window_left(c), nil, C.text
-    local ratio, fill = math.min(1, c.cur / c.ok), C.fill
-    if left > 0 then
-        ratio, fill, status = left / c.max, C.window, tr("RELEASED: ", "SOLTOU: ") .. left .. "f"
-    elseif c.cur >= c.ok then
-        fill, status = C.ready, tr("READY", "PRONTO")
-    elseif c.rel and not c.rel.consumed and c.rel.val >= 20 and c.rel.val < c.ok and c.cur < 15 and core.i - c.rel.i < 45 then
-        status, color = string.format(tr("%df short", "faltou %df"), c.ok - c.rel.val), C.bad
-    else
-        status = c.cur .. " / " .. c.ok
+-- Shapes. The draw list gives round and smooth edges; without it, plain rectangles.
+local list
+local function box(x, y, w, h, color, round)
+    if w <= 0 then return end
+    if list then list:add_rect_filled({ x, y }, { x + w, y + h }, color, round or 0, 0)
+    else draw.filled_rect(x, y, w, h, color) end
+end
+local ANGLE = { ["6"] = 0, ["3"] = 45, ["2"] = 90, ["1"] = 135, ["4"] = 180, ["7"] = 225, ["8"] = 270, ["9"] = 315 }
+local function arrow(cx, cy, r, dir, color)
+    local a = math.rad(ANGLE[dir])
+    local co, si = math.cos(a) * r, math.sin(a) * r
+    local function quad(...)
+        local p = { ... }
+        local q = {}
+        for n = 1, 8, 2 do q[n], q[n + 1] = cx + p[n] * co - p[n + 1] * si, cy + p[n] * si + p[n + 1] * co end
+        draw.filled_quad(q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8], color)
     end
-    if ratio > 0 then draw.filled_rect(x, y, w * ratio, h, fill) end
-    draw.outline_rect(x, y, w, h, C.line)
-    text(tx(label), x + 8 * u, y + 3 * u, C.text)
-    local s = tx(status)
-    text(s, x + w - width(s) - 8 * u, y + 3 * u, color)
+    quad(-1, -0.17, 0.2, -0.17, 0.2, 0.17, -1, 0.17)
+    quad(0.1, -0.72, 1, 0, 1, 0, 0.1, 0.72)
 end
 
--- Picks the cards: a success never pushes an explained mistake off the screen
-local function pick_cards()
-    local out, left, now = {}, cfg.max_cards, os.clock()
-    for pass = 1, 2 do
-        for _, e in ipairs(events) do
-            if left <= 0 then return out end
-            local fresh = cfg.keep_cards or now - e.clock <= (e.brief and 2.5 or cfg.card_seconds)
-            if (pass == 1) == (e.type ~= "ok") and fresh and e.clock > cards_after then
-                out[e], left = true, left - 1
-            end
+-- One panel, three columns: name, bar, state. Everything lines up with them.
+local WIDTH, PAD, ROW, BAR_X, STATE_W = 380, 16, 28, 100, 66
+
+local function draw_row(label, x, y, color)
+    put(F.label, tx(label), x + PAD * U, y + ROW * U / 2, color)
+    return x + (PAD + BAR_X) * U, (WIDTH - PAD * 2 - BAR_X - STATE_W) * U, y + ROW * U / 2, x + (WIDTH - PAD) * U
+end
+local function draw_gauge(label, c, x, y)
+    local left, ready = window_left(c), c.cur >= c.ok
+    local part, color, state, state_color = math.min(1, c.cur / c.ok), C.fill, c.cur > 0 and tostring(c.cur) or nil, C.soft
+    if left > 0 then part, color, state, state_color = left / c.max, C.good, fr(left), C.good
+    elseif ready then color, state, state_color = C.good, tr("Ready", "Pronto"), C.good end
+    -- a special that worked is confirmed here for a moment, next to its own bar
+    for _, e in ipairs(events) do
+        if os.clock() - e.clock > 1.5 then break end
+        if e.gauge == c and e.good ~= nil and cfg.show_success and not ready and left == 0 then
+            state, state_color = e.kind == "perfect" and tr("Perfect", "Perfeito") or tr("Done", "Saiu"), e.kind == "perfect" and C.good or C.text
+            break
         end
     end
-    return out
+    local bx, bw, cy, right = draw_row(label, x, y, (ready or left > 0) and C.text or C.soft)
+    box(bx, cy - 4 * U, bw, 8 * U, C.track, 4 * U)
+    if part > 0 then box(bx, cy - 4 * U, math.max(8 * U, bw * part), 8 * U, color, 4 * U) end
+    if state then put(F.label, tx(state), right, cy, state_color, true) end
+end
+local function draw_score(x, y)
+    local bx, bw, cy, right = draw_row(tr("Last 10", "Últimas 10"), x, y, C.soft)
+    local d, good = 8 * U, 0
+    for n = 1, 10 do
+        local v = score[n]
+        if v then good = good + 1 end
+        box(bx + (bw - d) * (n - 1) / 9, cy - d / 2, d, d, v == nil and C.track or v and C.good or C.bad, d / 2)
+    end
+    put(F.label, good .. "/" .. #score, right, cy, C.soft, true)
+end
+
+local LINE = 24
+local function prepare(e)                       -- the hint is broken into lines only once
+    local v = e.view
+    if v.unit ~= U or v.plain ~= cfg.no_accents then
+        once("first explanation")
+        v.unit, v.plain, v.lines = U, cfg.no_accents, wrap(F.body, tx(v.hint or ""), (WIDTH - PAD * 2) * U)
+    end
+    return (8 + 32 + #v.lines * LINE + ((v.keys or v.combo) and 32 or 0)) * U
+end
+local function draw_message(e, x, y)
+    local v, u = e.view, U
+    local left, right = x + PAD * u, x + (WIDTH - PAD) * u
+    local cy = y + (8 + 16) * u
+    put(F.head, tx(v.head), left, cy, v.good and C.good or C.text)
+    if v.amount then put(F.head, v.amount, right, cy, e.good and C.soft or C.bad, true) end
+    cy = cy + (16 + LINE / 2) * u
+    for _, l in ipairs(v.lines) do put(F.body, l, left, cy, C.hint); cy = cy + LINE * u end
+    if not (v.keys or v.combo) then return end
+
+    -- the moves and the command in one line; only the wrong part has color
+    cy = y + (8 + 32 + #v.lines * LINE + 18) * u
+    local gap, all = 12 * u, {}
+    for _, m in ipairs(v.combo or {}) do all[#all + 1] = { m = m, w = width(F.body, tx(m.text)) } end
+    for _, k in ipairs(v.keys or {}) do all[#all + 1] = { m = k, w = ANGLE[k.key] and 16 * u or width(F.body, k.key) } end
+    local first, used = #all + 1, 0
+    for n = #all, 1, -1 do                       -- when it does not fit, the last moves stay
+        if used + all[n].w > right - left then break end
+        first, used = n, used + all[n].w + gap
+    end
+    local at = left
+    for n = first, #all do
+        local m, color = all[n].m, all[n].m.bad and C.bad or C.soft
+        if m.text then put(F.body, tx(m.text), at, cy, color)
+        elseif ANGLE[m.key] then arrow(at + 8 * u, cy, 8 * u, m.key, color)
+        else put(F.body, m.key == "5" and "N" or m.key, at, cy, color) end
+        at = at + all[n].w + gap
+    end
+end
+
+-- What to explain: the newest mistake, or the newest success when there is no mistake.
+-- It stays until the training reset, so a success never hides a mistake.
+local function current_message()
+    local success
+    for _, e in ipairs(events) do
+        if e.clock <= cards_after or (not cfg.keep_cards and os.clock() - e.clock > cfg.card_seconds) then break end
+        if e.good == false then return e end
+        success = success or (e.good and cfg.show_success and e) or nil
+    end
+    return success
 end
 local function draw_hud()
     if not game.active or game.paused then return end
     local ds = imgui.get_display_size()
     if not ds or ds.x <= 0 then return end
     if ds.y >= 600 and math.abs(ds.y - cfg.screen_h) > 1 then cfg.screen_h = math.floor(ds.y); cfg_dirty_at = os.clock() end
-    if has_size_api then font_px = math.max(12, math.min(60, math.floor(BASE_PX * ds.y / 1080 * cfg.scale + 0.5))) end
+    if has_size_api then set_unit(ds.y) end        -- old builds keep the size loaded at the start
+    local ok, dl = pcall(function() return imgui.get_background_draw_list() end)
+    list = ok and dl or nil
 
-    local u = font_px / BASE_PX       -- everything follows the real letter size
-    local w, h, gap = 300 * u, 28 * u, 10 * u
-    local x0, y = cfg.x * ds.x - w - gap / 2, cfg.y * ds.y
-
+    local rows = {}
     if cfg.show_bars then
-        with_font(function()
-            draw_bar("SONIC BOOM", core.sb, x0, y, w, h, u)
-            draw_bar("FLASH KICK", core.fk, x0 + w + gap, y, w, h, u)
-            if cfg.show_super and game.charges and game.charges.sa then
-                draw_bar("SA1 / SA3", core.sa, x0, y + h + gap, w * 2 + gap, h, u)
-            end
-        end)
-        y = y + h + gap
-        if cfg.show_super and game.charges and game.charges.sa then y = y + h + gap end
-    end
-
-    if not cfg.show_cards then return end
-    local visible_cards = pick_cards()
-    local cw = w * 2 + gap
-    for _, e in ipairs(events) do
-        if visible_cards[e] then
-            local key = cw .. (cfg.no_accents and "a" or "b")
-            if e.wrap_key ~= key or not e.wrap then
-                once("first text card")
-                e.wrap_key, e.wrap = key, { title = {}, body = {} }
-                with_font(function()
-                    e.wrap.title = wrap(tx(e.title), cw - 24 * u)
-                    for _, l in ipairs(e.lines) do for _, p in ipairs(wrap(tx(l), cw - 24 * u)) do table.insert(e.wrap.body, p) end end
-                end)
-            end
-            local th, bh = 27 * u, 25 * u
-            local ch = #e.wrap.title * th + #e.wrap.body * bh + 14 * u
-            draw.filled_rect(x0, y, cw, ch, C.bg)
-            draw.filled_rect(x0, y, 5 * u, ch, C[e.color] or C.info)
-            local ty = y + 6 * u
-            with_font(function()
-                for _, l in ipairs(e.wrap.title) do text(l, x0 + 14 * u, ty, C[e.color] or C.info); ty = ty + th end
-                for _, l in ipairs(e.wrap.body) do text(l, x0 + 14 * u, ty, C.text); ty = ty + bh end
-            end)
-            y = y + ch + gap
+        rows[1] = function(x, y) draw_gauge("Sonic Boom", core.sb, x, y) end
+        if cfg.focus ~= 2 then rows[2] = function(x, y) draw_gauge("Flash Kick", core.fk, x, y) end end
+        if cfg.focus ~= 2 and cfg.show_super and game.charges and game.charges.sa then
+            rows[3] = function(x, y) draw_gauge("SA1 / SA3", core.sa, x, y) end
         end
     end
+    if cfg.show_score then rows[#rows + 1] = draw_score end
+    local message = cfg.show_cards and current_message() or nil
+    if #rows == 0 and not message then return end
+
+    local x, y = math.floor(cfg.x * ds.x - WIDTH * U / 2), math.floor(cfg.y * ds.y)
+    local extra = message and prepare(message) or 0
+    box(x, y, WIDTH * U, (20 + #rows * ROW) * U + extra, C.panel, 10 * U)
+    y = y + 10 * U
+    for _, row in ipairs(rows) do row(x, y); y = y + ROW * U end
+    if message then draw_message(message, x, y) end
 end
 
 -- ---------------------------------------------------------------------------
@@ -1376,37 +1551,44 @@ local function sec_screen()
     check(tr("Super bar", "Barra dos supers"), "show_super")
     check(tr("Explanations", "Explicações"), "show_cards")
     check(tr("Show successes too", "Mostrar também os acertos"), "show_success")
+    check(tr("Last 10 attempts", "Últimas 10 tentativas"), "show_score")
+    imgui.same_line()
+    if imgui.button(tr("Restart count", "Zerar")) then score = {} end
     check(tr("Keep explanations until reset", "Manter as explicações até reiniciar"), "keep_cards")
     if not cfg.keep_cards then slide(tr("Time on screen (s)", "Tempo na tela (s)"), "card_seconds", 2, 30, true) end
     if imgui.button(tr("Clear the screen now", "Limpar a tela agora")) then cards_after = os.clock() end
-    slide(tr("Explanations at once", "Explicações por vez"), "max_cards", 1, 5, true)
     slide(tr("Position X", "Posição X"), "x", 0.15, 0.85)
     slide(tr("Position Y", "Posição Y"), "y", 0.0, 0.9)
     slide(tr("Size", "Tamanho"), "scale", 0.6, 2.0)
     if not has_size_api then imgui.text(tx(tr("The size changes the next time the game opens.", "O tamanho muda na próxima vez que o jogo abrir."))) end
     check(tr("No accents", "Sem acentos"), "no_accents")
 end
-local function sec_history()
-    if imgui.button(tx(tr("Clear", "Limpar"))) then events = {}; log_dirty = os.clock(); flush_log(true) end
-    if #events == 0 then imgui.text(tx(tr("Nothing yet.", "Nada ainda."))) end
-    for n, e in ipairs(events) do
-        if n > 15 then break end
-        imgui.text(tx(e.title))
-        for _, l in ipairs(e.lines) do imgui.text("   " .. tx(l)) end
-    end
-end
 local function sec_errors()
     for _, e in ipairs(diag.errors) do imgui.text((e:gsub("%%", ""))) end
 end
 
-local function draw_window()
-    if not window_visible() then return end
+-- Same colors as the HUD. The numbers follow the ImGui color list, which is the same up
+-- to 18 in every version; from there on neighbors have close colors on purpose.
+local THEME = {
+    [0] = 0xF4F5F7, [2] = 0x0F1115, [4] = 0x16191E, [5] = 0x2C3037, [7] = 0x22262C, [8] = 0x2C3037, [9] = 0x363B43,
+    [10] = 0x16191E, [11] = 0x22262C, [12] = 0x16191E, [18] = 0x4ADE80, [19] = 0x979EA9, [20] = 0x979EA9, [21] = 0x2C3037,
+    [22] = 0x3D434C, [23] = 0x3D434C, [24] = 0x22262C, [25] = 0x2C3037, [26] = 0x2C3037,
+}
+local function push_theme()
+    local n = 0
+    for id, hex in pairs(THEME) do
+        local ok = pcall(imgui.push_style_color, id, Vector4f.new((hex >> 16) / 255, ((hex >> 8) & 255) / 255, (hex & 255) / 255, 0.97))
+        if ok then n = n + 1 end
+    end
+    return n
+end
+local function window_body()
     imgui.set_next_window_pos(Vector2f.new(60, 140), 4, Vector2f.new(0, 0))   -- 4 = first use only
     imgui.set_next_window_size(Vector2f.new(460, 480), 4)
     local open = imgui.begin_window("Guile Charge Coach", true, 0)
     local ok, err = pcall(function()
         local lch, lv = imgui.combo("Language / Idioma", cfg.lang, { "English", tx("Português") })
-        if lch then cfg.lang = lv; snd.status = nil; changed_cfg() end
+        if lch then cfg.lang = lv; snd.status = nil; cards_after = os.clock(); changed_cfg() end
         if check(tr("Mod on", "Mod ligado"), "enabled") then start_crashed = false end
         if start_crashed then
             imgui.text(tx(tr("The game closed while the mod was starting last time.", "O jogo fechou enquanto o mod iniciava na última vez.")))
@@ -1415,15 +1597,26 @@ local function draw_window()
         imgui.text(tx(game.active and (tr("Reading Guile on P", "Lendo o Guile do P") .. (game.idx + 1)) or tr("Idle: open Training, Trials or a Replay with Guile", "Parado: abra o treino, os trials ou um replay com o Guile")))
         local ch, v = imgui.combo(tr("Side", "Lado"), cfg.side, { tx(tr("Automatic", "Automático")), "P1", "P2" })
         if ch then cfg.side = v; changed_cfg() end
+        local mch, mode = imgui.combo(tr("Practice", "Treinar"), cfg.focus, { tx(tr("Everything", "Tudo")), tx(tr("Only perfect Booms in combos", "Só Boom perfeito em combo")) })
+        if mch and mode ~= cfg.focus then
+            cfg.focus, score, cards_after = mode, {}, os.clock()
+            changed_cfg()
+        end
         section(tr("Sound", "Som"), sec_sound)
         section(tr("Screen", "Tela"), sec_screen)
-        section(tr("History", "Histórico"), sec_history)
         if #diag.errors > 0 then section(tr("Errors", "Erros"), sec_errors) end
         imgui.text(tx(tr("F8 opens and closes this window.", "F8 abre e fecha esta janela.")))
     end)
     imgui.end_window()
     if not ok then note_error("window", err) end
     if open == false then cfg.window, win.pinned = false, false; changed_cfg() end
+end
+local function draw_window()
+    if not window_visible() then return end
+    local n = push_theme()
+    local ok, err = pcall(window_body)
+    if n > 0 then imgui.pop_style_color(n) end
+    if not ok then error(err, 0) end
 end
 
 local function hotkey()
@@ -1461,5 +1654,5 @@ end
 pcall(function()
     diag.reframework = { commit = reframework.get_commit_hash(), date = reframework.get_build_date(), count = reframework.get_commit_count() }
 end)
-diag.font = { new_api = has_size_api, size = font_px }
+diag.font = { new_api = has_size_api, unit = U, sizes = { F.head.px, F.body.px, F.label.px } }
 diag_dirty = true

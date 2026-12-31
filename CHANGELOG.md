@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.9.0 - 2026-12-30
+
+- New look: one small dark panel, easier to read while you play. Green means it worked, red means a mistake.
+- Shorter explanations: what went wrong, by how many frames and what to do. The wrong part of the command is in red.
+- New practice mode: "Only perfect Booms in combos".
+- New count of the last 10 attempts. It stays when you reset the training position.
+- One explanation at a time. A success does not hide a mistake.
+- The options window has the same colors as the panel.
+- The history list was removed from the options window. The full explanations are still saved in `guile_coach_log.json`.
+
 ## 1.8.0 - 2026-12-30
 
 First public release.
